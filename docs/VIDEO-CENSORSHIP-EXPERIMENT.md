@@ -186,3 +186,25 @@ Any failed timestamp or count check aborts publication. Re-run with
 New manifests report `render_decoded_frames` (emitted window frames; actual
 decoder pre-roll is additional). Seeking may be slower on short inputs or
 widely scattered tiny windows; benchmark on representative movies.
+
+### Full playback review preview
+
+After a completed scan with replacement clips, run:
+
+    python app/video_preview.py source.mp4 --manifest /path/to/manifest.json --output source-preview.mp4 --encoder cpu
+
+Use `--encoder nvenc` on a compatible NVIDIA GPU. The preview validates the
+source and clip checksums, video frame count, FPS and replacement intervals,
+then creates a new H.264 MP4 with original frames outside the recorded mask
+intervals and replacement clip frames inside them. If present, the first
+source audio stream is encoded to AAC with the original timing relative to
+video. Other audio tracks and subtitles are not copied. It does not perform
+audio censorship. The generated file is a temporary review export, not a
+Plex stream splice; all frames are re-encoded and never replace the source.
+The output path must be new and its filesystem must support hard links for
+atomic publication without overwriting existing files.
+
+The authenticated Video Censorship page also offers **Generate playback
+preview** for the current completed job. The full preview is kept in that
+cache directory as a separate MP4; delete unwanted review copies to reclaim
+storage. Generating or viewing a preview never sets reviewed or splice_ready.
