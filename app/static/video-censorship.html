@@ -26,10 +26,16 @@ progress{width:100%;height:14px}video{display:block;width:100%;max-height:360px;
 <form id="job">
 <label for="path">Media file path</label><input id="path" type="text" required placeholder="/media/Movies/Example.mkv">
 <div class="grid">
-<div><label for="style">Censor style</label><select id="style"><option value="blur">Strong blur</option><option value="pixelate">Pixelation</option><option value="black">Opaque cover</option></select></div>
+<div><label for="style">Censor style</label><select id="style"><option value="soft-blur">Soft-edged blur</option><option value="blur">Strong rectangular blur</option><option value="pixelate">Pixelation</option><option value="black">Opaque cover</option></select></div>
 <div><label for="threshold">Confidence threshold</label><input id="threshold" type="number" min=".05" max="1" step=".05" value=".30" required></div>
 <div><label for="stride">Detection frequency</label><select id="stride"><option value="1">Every frame (recommended)</option><option value="2">Every 2 frames</option><option value="3">Every 3 frames</option></select></div>
 </div>
+<div class="grid">
+<div><label for="resolution">AI model</label><select id="resolution"><option value="320">320n</option><option value="640">640m (local model)</option></select></div>
+<div><label for="device">Inference device</label><select id="device"><option value="cpu">CPU</option><option value="cuda">NVIDIA CUDA</option></select></div>
+<div><label for="encoder">Clip encoder</label><select id="encoder"><option value="cpu">CPU H.264</option><option value="nvenc">NVIDIA NVENC</option></select></div>
+</div>
+<div class="choices"><label><input id="tiles" type="checkbox" checked> Overlapping tiles</label><label><input id="flow" type="checkbox" checked> Bidirectional motion tracking</label></div>
 <label>Regions to censor</label><div class="choices" id="classes">
 <label><input type="checkbox" value="FEMALE_BREAST_EXPOSED" checked> Exposed breasts</label>
 <label><input type="checkbox" value="FEMALE_GENITALIA_EXPOSED" checked> Female genitalia</label>
@@ -58,11 +64,11 @@ async function refresh(){
   const s=await api('status');
   const busy=['running','cancelling'].includes(s.status);
   const missing=Object.entries(s.dependencies).filter(x=>!x[1]).map(x=>x[0]);
-  $('deps').textContent=missing.length?'Missing optional dependencies: '+missing.join(', '):'Local NudeNet 320 detector available.';
+  $('deps').textContent=missing.length?'Missing optional dependencies: '+missing.join(', '):'Local NudeNet detector available.';
   $('start').disabled=busy||missing.length>0;
   $('stop').disabled=s.status!=='running';
   $('progress').value=s.status==='complete'?100:s.total?Math.min(100,100*s.done/s.total):0;
-  $('status').textContent=[s.status,s.source,s.phase,s.total?s.done+' / '+s.total+' frames':'',s.error,s.status==='complete'?s.detected_frames+' detected frames; '+s.clips.length+' cached clips; not yet Plex-ready.':''].filter(Boolean).join(' · ');
+  $('status').textContent=[s.status,s.source,s.phase,s.total?s.done+' / '+s.total+' frames':'',s.error,s.status==='complete'?s.detected_frames+' directly detected frames; '+s.masked_frames+' masked frames; '+s.clips.length+' cached clips; not yet Plex-ready.':''].filter(Boolean).join(' · ');
   if(s.status==='complete'&&s.cache_key!==shown){
    shown=s.cache_key; $('clips').replaceChildren();
    if(!s.clips.length){$('clips').textContent='No detections; this does not guarantee the video is clean.';}
@@ -78,7 +84,7 @@ async function refresh(){
 }
 $('job').addEventListener('submit',async e=>{
  e.preventDefault(); $('start').disabled=true;
- try{await api('jobs',{path:$('path').value,style:$('style').value,threshold:Number($('threshold').value),stride:Number($('stride').value),classes:[...$('classes').querySelectorAll('input:checked')].map(x=>x.value)});await refresh();}
+ try{await api('jobs',{path:$('path').value,style:$('style').value,threshold:Number($('threshold').value),stride:Number($('stride').value),resolution:Number($('resolution').value),device:$('device').value,encoder:$('encoder').value,tiles:$('tiles').checked,tracking:$('flow').checked?'flow':'hold',classes:[...$('classes').querySelectorAll('input:checked')].map(x=>x.value)});await refresh();}
  catch(e){alert(e.message);await refresh();}
 });
 $('stop').onclick=async()=>{try{await api('cancel',{});await refresh();}catch(e){alert(e.message);}};

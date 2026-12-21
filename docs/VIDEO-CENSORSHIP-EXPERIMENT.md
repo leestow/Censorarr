@@ -1,4 +1,4 @@
-# Experimental offline video censorship (stage 1)
+# Experimental offline video censorship
 
 This feature is opt-in and isolated from Censorarr's normal profanity workflow. It
 scans individual movies or episodes, records tracked regional masks, and saves
@@ -28,9 +28,7 @@ For a locally downloaded 640m ONNX model:
 
     python app/video_censor.py /path/movie.mp4 --cache /path/video-cache --resolution 640 --model-path /path/640m.onnx
 
-The UI currently supports 320 only. The GPU worker protocol and automated
-Radarr/Sonarr queue integration are intentionally unchanged; CUDA acceleration is
-not validated or configured in this stage.
+Stage 2 adds optional 640m, tiles, optical-flow tracking and CUDA/NVENC switches (see below). The GPU worker protocol and automated Radarr/Sonarr queue integration remain unchanged.
 
 ## Cache contract
 
@@ -54,8 +52,8 @@ review approval; manifests explicitly mark reviewed=false and splice_ready=false
   unsupported formats fail rather than silently shift timestamps.
 - Model detection runs every frame by default at reduced resolution; spatial
   padding and conservative overlapping-box association bridge short gaps.
-  This is not optical-flow or persistent identity tracking. Brief flashes,
-  occlusion and distant subjects can be missed. Sampling fewer frames is riskier.
+  The optional flow mode uses local optical flow, not persistent identity tracking.
+  Brief flashes, occlusion and distant subjects can be missed. Sampling fewer frames is riskier.
 - Review all content before family viewing. A zero-detection video is not a
   certification. Opaque cover is more conservative than blur.
 - A scan plus flagged-clip render can take two decoding passes. SHA-256 reads
@@ -74,3 +72,52 @@ review approval; manifests explicitly mark reviewed=false and splice_ready=false
 Tests use synthetic FFmpeg test patterns and an injected detector; they validate
 frame ranges, conservative tracking, clip rendering and cancellation, not AI
 accuracy. For real detector testing, use local media you are permitted to process.
+
+## Stage 2: tiled detection, motion tracking, and NVIDIA acceleration
+
+Test the improved options from the CLI before using them for family viewing.
+The existing basic command remains compatible, and old cache results remain intact.
+
+For Windows in the existing test virtual environment (Python 3.10), install CUDA
+12 / cuDNN 9 runtime wheels alongside the GPU ONNX Runtime. **Do not install both
+onnxruntime and onnxruntime-gpu into the same environment.** The optional NudeNet
+package metadata declares the CPU ONNX distribution; its import works with the
+GPU replacement. Running a dependency resolver for NudeNet again may reinstall
+the CPU distribution, so do the replacement last.
+
+    .\.venv\Scripts\python.exe -m pip uninstall -y onnxruntime onnxruntime-gpu
+    .\.venv\Scripts\python.exe -m pip install "onnxruntime-gpu[cuda,cudnn]==1.23.2"
+
+A compatible NVIDIA driver and FFmpeg with h264_nvenc are required. See
+https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html for
+runtime prerequisites. On Windows the engine preloads the NVIDIA runtime DLLs
+from site-packages, explicitly sets session providers (NudeNet 3.4.2 ignores its
+providers argument internally), disables provider failure fallback and runs a
+warm-up inference. A CUDA-requested job fails if CUDA is not the active primary
+provider. Unsupported individual ONNX nodes may still execute on CPU. It reports
+the session provider in console progress and the manifest.
+
+    .\.venv\Scripts\python.exe app\video_censor.py test.mp4 --cache ".\video-cache" --resolution 640 --model-path ".\640m.onnx" --tiles --tracking flow --track-frames 18 --style soft-blur --device cuda --encoder nvenc
+
+Tiles cover the complete frame with overlap and include a global view. Analysis
+is limited to 1920 pixels along the longest axis, rather than 640. Direct
+detections anchor optical flow; each anchor is propagated at most 18 frames
+(default), stopping at shot changes or unreliable local features. Mask size and
+position change per frame. Feathering happens outside the fully protected core,
+not across the detected region. Tracking can still drift or miss parts and must
+be reviewed. `masked_frames` counts directly detected and successfully tracked
+frames; `detected_frames` counts only direct AI detections.
+
+GPU inference and NVENC encoding are separate switches. Decoding, optical flow,
+tile preprocessing, and blur compositing remain CPU-side for this revision.
+Use `--encoder cpu` if NVENC cannot encode, without changing CUDA inference.
+
+The manual web page now exposes the same switches. For 640m in that page, place
+the model at `models/640m.onnx` alongside the Censorarr config file. The CLI
+accepts a separate local path. GPU workers and Plex integration remain pending.
+These options have synthetic regression tests, but CUDA/NVENC must still be
+validated on a compatible actual GPU.
+
+Run all tests:
+
+    python -m unittest discover -s tests -p "test_video_*.py" -v

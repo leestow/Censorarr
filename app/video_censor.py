@@ -21,7 +21,7 @@ CLASSES = (
     "FEMALE_BREAST_EXPOSED", "FEMALE_GENITALIA_EXPOSED",
     "MALE_GENITALIA_EXPOSED", "BUTTOCKS_EXPOSED", "ANUS_EXPOSED",
 )
-SCHEMA = 1
+SCHEMA = 2
 ALL_CLASSES = CLASSES + ("MALE_BREAST_EXPOSED",)
 CREATE_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -36,6 +36,11 @@ class Options:
     margin: float = .20
     style: str = "blur"
     classes: tuple[str, ...] = CLASSES
+    tiles: bool = False
+    tracking: str = "hold"
+    track_frames: int = 18
+    device: str = "cpu"
+    encoder: str = "cpu"
 
     def __post_init__(self):
         if self.resolution not in (320, 640) or (self.resolution == 640 and not self.model_path):
@@ -44,8 +49,12 @@ class Options:
             raise ValueError("Invalid confidence or sampling stride (1–6)")
         if not 0 <= self.hold_frames <= 30 or not 0 <= self.margin <= 1:
             raise ValueError("Invalid temporal or spatial padding")
-        if self.style not in ("blur", "pixelate", "black") or not self.classes or not set(self.classes) <= set(ALL_CLASSES):
+        if self.style not in ("blur", "soft-blur", "pixelate", "black") or not self.classes or not set(self.classes) <= set(ALL_CLASSES):
             raise ValueError("Invalid censor style or selected classes")
+        if self.tracking not in ("hold", "flow") or not 1 <= self.track_frames <= 60:
+            raise ValueError("Invalid tracking mode or maximum tracking frames")
+        if self.device not in ("cpu", "cuda") or self.encoder not in ("cpu", "nvenc"):
+            raise ValueError("Invalid inference device or encoder")
 
 
 def _run(cmd):
@@ -208,7 +217,22 @@ def obscure(frame, boxes, style):
         roi = frame[y1:y2, x1:x2]
         if not roi.size:
             continue
-        if style == "black":
+        if style == "soft-blur":
+            import cv2
+            # Preserve full-strength masking of the detected rectangle.
+            # Feather only OUTSIDE it so sensitive edges never fade to clear.
+            pad = max(4, round(min(x2-x1,y2-y1)*.18))
+            left, top = max(0,x1-pad), max(0,y1-pad)
+            right, bottom = min(width,x2+pad), min(height,y2+pad)
+            patch = frame[top:bottom,left:right]
+            kernel = max(8., max(roi.shape[:2])/3)
+            blurred = cv2.GaussianBlur(patch.copy(),(0,0),sigmaX=kernel,sigmaY=kernel)
+            yy,xx = np.ogrid[top:bottom,left:right]
+            dist = np.sqrt(np.maximum(np.maximum(x1-xx,xx-(x2-1)),0)**2 +
+                           np.maximum(np.maximum(y1-yy,yy-(y2-1)),0)**2)
+            alpha = np.clip(1-dist/pad,0,1).astype(np.float32)[...,None]
+            patch[:] = np.rint(patch*(1-alpha)+blurred*alpha).astype(np.uint8)
+        elif style == "black":
             roi[:] = 0
         elif style == "pixelate":
             # At most 5 x 5 color blocks, even at UHD resolution.
@@ -229,12 +253,13 @@ def obscure(frame, boxes, style):
 
 
 @contextmanager
-def encoder(path, info, ffmpeg):
+def encoder(path, info, ffmpeg, mode="cpu"):
+    codec = (["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0"]
+             if mode == "nvenc" else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"])
     with tempfile.TemporaryFile() as errors:
         p = subprocess.Popen([ffmpeg, "-nostdin", "-v", "error", "-y", "-f", "rawvideo",
             "-pix_fmt", "bgr24", "-s", f'{info["width"]}x{info["height"]}',
-            "-r", info["fps"], "-i", "-", "-an", "-c:v", "libx264", "-preset", "veryfast",
-            "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(path)],
+            "-r", info["fps"], "-i", "-", "-an", *codec, "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(path)],
             stdin=subprocess.PIPE, stderr=errors, creationflags=CREATE_FLAGS)
         try:
             yield p.stdin
@@ -249,10 +274,36 @@ def encoder(path, info, ffmpeg):
 
 
 def _make_detector(options):
+    import inspect
+    import onnxruntime as ort
     from nudenet import NudeDetector
+    desired = "CUDAExecutionProvider" if options.device == "cuda" else "CPUExecutionProvider"
+    providers = [desired, "CPUExecutionProvider"] if options.device == "cuda" else [desired]
+    if options.device == "cuda":
+        if hasattr(ort, "preload_dlls") and os.name == "nt":
+            ort.preload_dlls(directory="")
+        if desired not in ort.get_available_providers():
+            raise RuntimeError("CUDA provider unavailable. Install onnxruntime-gpu and CUDA 12/cuDNN 9 runtimes.")
+    kwargs = {}
     if options.model_path:
-        return NudeDetector(model_path=options.model_path, inference_resolution=options.resolution)
-    return NudeDetector()
+        kwargs.update(model_path=options.model_path,inference_resolution=options.resolution)
+    if "providers" in inspect.signature(NudeDetector).parameters:
+        kwargs["providers"] = providers
+    detector = NudeDetector(**kwargs)
+    session = detector.onnx_session
+    if session.get_providers()[0] != desired:
+        session.set_providers(providers)
+    if session.get_providers()[0] != desired:
+        raise RuntimeError(f"Requested {desired}, but active providers are {session.get_providers()}")
+    if hasattr(session,"disable_fallback"):
+        session.disable_fallback()
+    if options.device == "cuda":
+        # A real inference catches deferred CUDA library/session failures.
+        import numpy as np
+        detector.detect(np.zeros((options.resolution,options.resolution,3),dtype=np.uint8))
+        if session.get_providers()[0] != desired:
+            raise RuntimeError("CUDA inference unexpectedly fell back to CPU")
+    return detector
 
 
 def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ffmpeg",
@@ -291,23 +342,34 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
     if _stat(source) != initial:
         raise RuntimeError("Source changed during analysis")
     detector = detector if detector is not None else _make_detector(options)
-    sw = max(2, round(info["width"] * min(1., 640/max(info["width"], info["height"]))))
-    sh = max(2, round(info["height"] * min(1., 640/max(info["width"], info["height"]))))
+    session = getattr(detector,"onnx_session",None)
+    active_providers = session.get_providers() if session is not None else ["injected-test"]
+    progress("inference:" + active_providers[0],0,total)
+    from video_motion import MotionMasks, detect_tiled
+    scan_size = 1920 if options.tiles else 640
+    scale = min(1.,scan_size/max(info["width"],info["height"]))
+    sw = max(2,round(info["width"]*scale))
+    sh = max(2,round(info["height"]*scale))
+    motion = MotionMasks(options.track_frames) if options.tracking == "flow" else None
     hits = {}
     count = 0
     with decoded(source, sw, sh, ffmpeg) as frames:
         for i, frame in enumerate(frames):
             _check(cancelled)
             count += 1
+            boxes = []
             if i % options.stride == 0:
-                boxes = normalize(detector.detect(frame), sw, sh, options)
+                boxes = (detect_tiled(detector,frame,options,normalize,cancelled) if options.tiles
+                         else normalize(detector.detect(frame),sw,sh,options))
                 if boxes:
                     hits[i] = boxes
+            if motion is not None:
+                motion.add(i,frame,boxes)
             if i % 30 == 0:
                 progress("detecting", count, total)
     if count != total:
         raise RuntimeError("Probe/decode frame count mismatch")
-    masks = build_masks(hits, total, options)
+    masks = motion.result() if motion is not None else build_masks(hits, total, options)
     fps = Fraction(info["fps"])
     tb = Fraction(info["time_base"])
     ranges = spans(masks)
@@ -330,7 +392,7 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
                         start, end = current
                         if i == start:
                             filename = f"clip-{start:09d}.mp4"
-                            writer = clip_stack.enter_context(encoder(stage / filename, info, ffmpeg))
+                            writer = clip_stack.enter_context(encoder(stage / filename, info, ffmpeg, options.encoder))
                         if start <= i < end:
                             writer.write(obscure(frame, masks[i], options.style).tobytes())
                         if i == end-1:
@@ -354,7 +416,8 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
         report = {"schema": SCHEMA, "complete": True, "reviewed": False,
                   "source_sha256": source_hash, "source_stat": initial,
                   "model": model_id, "options": asdict(options), "video": info,
-                  "detected_frames": len(hits), "masks": masks, "clips": clips,
+                  "detected_frames": len(hits), "masked_frames": len(masks), "masks": masks, "clips": clips,
+                  "execution_providers": active_providers, "replacement_encoder": options.encoder,
                   "splice_ready": False, "audio": "original unchanged; clips are video-only"}
         (stage / "manifest.json").write_text(json.dumps(report, separators=(",", ":")), encoding="utf-8")
         _check(cancelled)
@@ -373,10 +436,18 @@ def main():
     parser.add_argument("--model-path", default="")
     parser.add_argument("--threshold", type=float, default=.30)
     parser.add_argument("--stride", type=int, default=1)
-    parser.add_argument("--style", choices=["blur","pixelate","black"], default="blur")
+    parser.add_argument("--style", choices=["blur","soft-blur","pixelate","black"], default="blur")
+    parser.add_argument("--tiles", action="store_true", help="Scan full view and overlapping near-square crops")
+    parser.add_argument("--tracking", choices=["hold","flow"], default="hold")
+    parser.add_argument("--track-frames", type=int, default=18)
+    parser.add_argument("--margin", type=float, default=.20)
+    parser.add_argument("--device", choices=["cpu","cuda"], default="cpu")
+    parser.add_argument("--encoder", choices=["cpu","nvenc"], default="cpu")
     args = parser.parse_args()
     options = Options(resolution=args.resolution, model_path=args.model_path,
-                      threshold=args.threshold, stride=args.stride, style=args.style)
+                      threshold=args.threshold, stride=args.stride, style=args.style,
+                      tiles=args.tiles, tracking=args.tracking, track_frames=args.track_frames,
+                      margin=args.margin, device=args.device, encoder=args.encoder)
     print(process_video(args.source, args.cache, options,
           progress=lambda phase, done, total: print(phase, done, total, flush=True)))
 

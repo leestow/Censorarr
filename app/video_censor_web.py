@@ -21,6 +21,11 @@ class JobRequest(BaseModel):
     threshold: float = Field(default=.30, gt=0, le=1)
     stride: int = Field(default=1, ge=1, le=6)
     classes: list[str] = Field(default_factory=lambda: list(video.CLASSES))
+    resolution: int = 320
+    tiles: bool = False
+    tracking: str = "hold"
+    device: str = "cpu"
+    encoder: str = "cpu"
 
 
 def install(app, core, safe_media_path):
@@ -50,8 +55,14 @@ def install(app, core, safe_media_path):
         if not all(dependencies().values()):
             raise HTTPException(503, "Install optional requirements-video.txt and FFmpeg/FFprobe first")
         try:
+            model = core.CONFIG.parent / "models" / "640m.onnx"
+            if body.resolution == 640 and not model.is_file():
+                raise ValueError(f"Install the 640m model at {model} first")
             options = video.Options(style=body.style, threshold=body.threshold, stride=body.stride,
-                                    classes=tuple(body.classes))
+                                    classes=tuple(body.classes), resolution=body.resolution,
+                                    model_path=str(model) if body.resolution==640 else "",
+                                    tiles=body.tiles, tracking=body.tracking,
+                                    device=body.device, encoder=body.encoder)
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         with lock:
@@ -75,6 +86,8 @@ def install(app, core, safe_media_path):
                     state.update(status="complete", phase="complete",
                                  cache_key=manifest.parent.name, clips=report["clips"],
                                  detected_frames=report["detected_frames"],
+                                 masked_frames=report.get("masked_frames",len(report["masks"])),
+                                 execution_providers=report.get("execution_providers",[]),
                                  reviewed=False, splice_ready=False)
             except InterruptedError:
                 with lock:
