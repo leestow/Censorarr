@@ -12,6 +12,7 @@ import math
 import os
 import subprocess
 import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from fractions import Fraction
@@ -273,6 +274,26 @@ def encoder(path, info, ffmpeg, mode="cpu"):
                 p.stdin.close()
 
 
+_DLL_DIRECTORY_HANDLES = []
+
+
+def _windows_nvidia_paths(ort):
+    """Keep vendor DLL search registrations alive for lazy cuDNN loads."""
+    nvidia = Path(ort.__file__).resolve().parent.parent / "nvidia"
+    if nvidia.is_dir():
+        directories = sorted({str(p.parent) for p in nvidia.rglob("*.dll")})
+        if directories:
+            old_path = os.environ.get("PATH", "")
+            existing = set(old_path.split(os.pathsep))
+            new = [d for d in directories if d not in existing]
+            if new:
+                os.environ["PATH"] = os.pathsep.join(new + [old_path])
+            for directory in directories:
+                _DLL_DIRECTORY_HANDLES.append(os.add_dll_directory(directory))
+    if hasattr(ort,"preload_dlls"):
+        ort.preload_dlls(directory="" if nvidia.is_dir() else None)
+
+
 def _make_detector(options):
     import inspect
     import onnxruntime as ort
@@ -280,8 +301,8 @@ def _make_detector(options):
     desired = "CUDAExecutionProvider" if options.device == "cuda" else "CPUExecutionProvider"
     providers = [desired, "CPUExecutionProvider"] if options.device == "cuda" else [desired]
     if options.device == "cuda":
-        if hasattr(ort, "preload_dlls") and os.name == "nt":
-            ort.preload_dlls(directory="")
+        if os.name == "nt":
+            _windows_nvidia_paths(ort)
         if desired not in ort.get_available_providers():
             raise RuntimeError("CUDA provider unavailable. Install onnxruntime-gpu and CUDA 12/cuDNN 9 runtimes.")
     kwargs = {}
@@ -309,6 +330,7 @@ def _make_detector(options):
 def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ffmpeg",
                   ffprobe="ffprobe", progress=lambda phase, done, total: None,
                   cancelled=lambda: False):
+    started = time.perf_counter()
     source, cache = Path(source).resolve(strict=True), Path(cache).resolve()
     if not source.is_file():
         raise ValueError("Select a video file")
@@ -353,6 +375,7 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
     motion = MotionMasks(options.track_frames) if options.tracking == "flow" else None
     hits = {}
     count = 0
+    detecting_started = time.perf_counter()
     with decoded(source, sw, sh, ffmpeg) as frames:
         for i, frame in enumerate(frames):
             _check(cancelled)
@@ -370,11 +393,13 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
     if count != total:
         raise RuntimeError("Probe/decode frame count mismatch")
     masks = motion.result() if motion is not None else build_masks(hits, total, options)
+    detection_seconds = time.perf_counter() - detecting_started
     fps = Fraction(info["fps"])
     tb = Fraction(info["time_base"])
     ranges = spans(masks)
     clips = []
     progress("rendering", 0, total)
+    rendering_started = time.perf_counter()
     # Atomic publication: interrupted jobs never look complete.
     with tempfile.TemporaryDirectory(prefix=".video-job-", dir=cache) as tmp:
         stage = Path(tmp) / "entry"
@@ -413,13 +438,18 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
         _check(cancelled)
         if _stat(source) != initial or digest_file(source, cancelled) != source_hash:
             raise RuntimeError("Source changed during processing")
+        rendering_seconds = time.perf_counter() - rendering_started
         report = {"schema": SCHEMA, "complete": True, "reviewed": False,
                   "source_sha256": source_hash, "source_stat": initial,
                   "model": model_id, "options": asdict(options), "video": info,
                   "detected_frames": len(hits), "masked_frames": len(masks), "masks": masks, "clips": clips,
                   "execution_providers": active_providers, "replacement_encoder": options.encoder,
+                  "timings_seconds": {"detect_and_track": round(detection_seconds,3),
+                                      "render_and_verify": round(rendering_seconds,3),
+                                      "total_before_publish": round(time.perf_counter()-started,3)},
+                  "scan_fps": round(total/max(detection_seconds,.001),2),
                   "splice_ready": False, "audio": "original unchanged; clips are video-only"}
-        (stage / "manifest.json").write_text(json.dumps(report, separators=(",", ":")), encoding="utf-8")
+        (stage / "manifest.json").write_text(json.dumps(report, separators=(",", ":"), allow_nan=False), encoding="utf-8")
         _check(cancelled)
         if dest.exists():
             raise RuntimeError("Another job created this cache entry; retry")
@@ -448,8 +478,11 @@ def main():
                       threshold=args.threshold, stride=args.stride, style=args.style,
                       tiles=args.tiles, tracking=args.tracking, track_frames=args.track_frames,
                       margin=args.margin, device=args.device, encoder=args.encoder)
-    print(process_video(args.source, args.cache, options,
-          progress=lambda phase, done, total: print(phase, done, total, flush=True)))
+    started = time.perf_counter()
+    manifest = process_video(args.source, args.cache, options,
+          progress=lambda phase, done, total: print(phase, done, total, flush=True))
+    print(manifest)
+    print(f"Elapsed: {time.perf_counter()-started:.2f}s")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import sys
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -46,9 +47,19 @@ class MotionTests(unittest.TestCase):
         b=cv2.warpAffine(a,np.float32([[1,0,5],[0,1,-3]]),(160,100))
         result=flow_box(a,b,(40/160,.25,90/160,.75))
         self.assertIsNotNone(result)
+        json.dumps(result, allow_nan=False)
+        self.assertTrue(all(isinstance(v,float) for v in result))
         self.assertAlmostEqual(result[0],45/160,delta=.02)
         self.assertAlmostEqual(result[1],.22,delta=.02)
         self.assertIsNone(flow_box(a,np.full_like(a,255),(40/160,.25,90/160,.75)))
+
+    def test_motion_masks_convert_numpy_scalars_for_manifest(self):
+        import numpy as np
+        m=MotionMasks(2,flow=lambda a,b,box:tuple(np.float32(v) for v in box),to_gray=lambda f:f)
+        m.add(0,0,[("a",(.3,.2,.5,.4))])
+        m.add(1,1,[])
+        self.assertEqual(sorted(m.result()),[0,1])
+        json.dumps(m.result(),allow_nan=False)
 
     def test_soft_blur_leaves_distant_pixels(self):
         import numpy as np

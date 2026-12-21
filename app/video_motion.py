@@ -117,7 +117,7 @@ def flow_box(a,b,box):
     cy=((y1+y2)/2*h-pc[1])*scale+qc[1]
     hw=(x2-x1)*w*scale/2; hh=(y2-y1)*h*scale/2
     out=(max(0.,(cx-hw)/w),max(0.,(cy-hh)/h),min(1.,(cx+hw)/w),min(1.,(cy+hh)/h))
-    return out if area(out)>0 else None
+    return tuple(float(v) for v in out) if area(out)>0 else None
 
 
 class MotionMasks:
@@ -176,4 +176,4 @@ class MotionMasks:
             self.direct.pop(i-self.max_frames-1,None)
 
     def result(self):
-        return {i:[b for _,b in items] for i,items in sorted(self.masks.items())}
+        return {int(i):[tuple(float(v) for v in b) for _,b in items] for i,items in sorted(self.masks.items())}
