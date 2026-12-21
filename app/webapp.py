@@ -17,6 +17,7 @@ from fastapi.responses import HTMLResponse, Response
 
 import dialogue_web
 import live_mute
+import video_censor_web
 import updater
 import webapp_core as core
 
@@ -217,6 +218,7 @@ def safe_media_path(raw: str, must_exist: bool = True) -> Path:
 
 core._allowed_media_mounts = _allowed_media_mounts
 core.safe_media_path = safe_media_path
+video_censor_web.install(app, core, safe_media_path)
 
 
 def _folder_picker_roots() -> list[Path]:
@@ -427,6 +429,20 @@ html.censorarr-first-paint .app-shell{visibility:hidden!important}
 <script src="/updater.js?v=2"></script>
 <script src="/dialogue-enhancement.js?v=1"></script>
 <script src="/live-mute.js?v=1"></script>
+<script>
+(function(){
+ const nav=document.querySelector(".side-nav");
+ if(nav && !document.getElementById("videoCensorNav")){
+  const link=document.createElement("a");
+  link.id="videoCensorNav";
+  link.className="tab";
+  link.href="/video-censorship";
+  link.style.textDecoration="none";
+  link.innerHTML='<span class="nav-icon">▣</span><span>Video Censorship</span>';
+  nav.appendChild(link);
+ }
+})();
+</script>
 <script>
 window.reprocess = async function(path) {
   if (!confirm('Force reprocess ' + basename(path) + '? Existing CLEAN will be replaced, not duplicated.')) return;

@@ -1,0 +1,385 @@
+"""Experimental offline regional censorship. Never modifies an input video.
+
+Produces independently encoded, video-only replacement clips with a frame/PTS
+manifest. These are NOT ready for direct compressed-stream splicing into Plex.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import subprocess
+import tempfile
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from fractions import Fraction
+from pathlib import Path
+
+CLASSES = (
+    "FEMALE_BREAST_EXPOSED", "FEMALE_GENITALIA_EXPOSED",
+    "MALE_GENITALIA_EXPOSED", "BUTTOCKS_EXPOSED", "ANUS_EXPOSED",
+)
+SCHEMA = 1
+ALL_CLASSES = CLASSES + ("MALE_BREAST_EXPOSED",)
+CREATE_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+@dataclass(frozen=True)
+class Options:
+    resolution: int = 320
+    model_path: str = ""
+    threshold: float = .30
+    stride: int = 1
+    hold_frames: int = 3
+    margin: float = .20
+    style: str = "blur"
+    classes: tuple[str, ...] = CLASSES
+
+    def __post_init__(self):
+        if self.resolution not in (320, 640) or (self.resolution == 640 and not self.model_path):
+            raise ValueError("640 requires a local 640m ONNX model; use bundled 320 otherwise")
+        if not 0 < self.threshold <= 1 or not 1 <= self.stride <= 6:
+            raise ValueError("Invalid confidence or sampling stride (1–6)")
+        if not 0 <= self.hold_frames <= 30 or not 0 <= self.margin <= 1:
+            raise ValueError("Invalid temporal or spatial padding")
+        if self.style not in ("blur", "pixelate", "black") or not self.classes or not set(self.classes) <= set(ALL_CLASSES):
+            raise ValueError("Invalid censor style or selected classes")
+
+
+def _run(cmd):
+    return subprocess.check_output(cmd, stderr=subprocess.PIPE, creationflags=CREATE_FLAGS)
+
+
+def probe(source: Path, ffprobe="ffprobe"):
+    # Frame timestamps are essential: average FPS alone is not enough for
+    # safe substitution on variable-frame-rate video.
+    data = json.loads(_run([ffprobe, "-v", "error", "-select_streams", "v:0",
+        "-show_streams", "-show_frames", "-show_entries",
+        "stream=width,height,avg_frame_rate,time_base,pix_fmt,color_transfer:stream_side_data=rotation:"
+        "frame=best_effort_timestamp,key_frame", "-of", "json", str(source)]))
+    stream = data["streams"][0]
+    width, height = stream["width"], stream["height"]
+    if width % 2 or height % 2 or stream.get("pix_fmt") not in ("yuv420p", "yuvj420p"):
+        raise ValueError("Initial renderer supports even-sized 8-bit 4:2:0 video only")
+    if stream.get("color_transfer") in ("smpte2084", "arib-std-b67") or any(
+        s.get("rotation", 0) for s in stream.get("side_data_list", [])
+    ):
+        raise ValueError("HDR and rotated sources are not supported in this prototype")
+    fps = Fraction(stream["avg_frame_rate"])
+    time_base = Fraction(stream["time_base"])
+    if fps <= 0 or fps > 120:
+        raise ValueError("Invalid or unsupported frame rate")
+    frames = data["frames"]
+    pts = [int(f["best_effort_timestamp"]) for f in frames]
+    if not pts:
+        raise ValueError("Video has no timestamped frames")
+    # Permit rounding to the nearest container tick, not actual VFR.
+    tolerance = max(float(time_base) * 1.01, .0001)
+    if any(b <= a for a, b in zip(pts, pts[1:])) or any(
+        abs(float((p - pts[0]) * time_base - Fraction(i, 1) / fps)) > tolerance
+        for i, p in enumerate(pts)
+    ):
+        raise ValueError("Variable/discontinuous frame timestamps are not supported")
+    return {"width": width, "height": height, "fps": str(fps),
+            "time_base": str(time_base), "first_pts": pts[0],
+            "frame_count": len(pts), "keyframes": [i for i, f in enumerate(frames) if f.get("key_frame") == 1]}, pts
+
+
+def _stat(source):
+    s = source.stat()
+    return {"size": s.st_size, "mtime_ns": s.st_mtime_ns, "ctime_ns": s.st_ctime_ns,
+            "inode": s.st_ino, "device": s.st_dev}
+
+
+def digest_file(path, cancelled=lambda: False):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            if cancelled():
+                raise InterruptedError("Video processing cancelled")
+            h.update(block)
+    return h.hexdigest()
+
+
+def _check(cancelled):
+    if cancelled():
+        raise InterruptedError("Video processing cancelled")
+
+
+def _stop(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+@contextmanager
+def decoded(source, width, height, ffmpeg="ffmpeg"):
+    import numpy as np
+    with tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen([ffmpeg, "-nostdin", "-v", "error", "-noautorotate", "-i", str(source),
+            "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", f"scale={width}:{height}",
+            "-fps_mode", "passthrough", "-pix_fmt", "bgr24", "-f", "rawvideo", "-"],
+            stdout=subprocess.PIPE, stderr=errors, creationflags=CREATE_FLAGS)
+        def read():
+            length = width * height * 3
+            while True:
+                buf = proc.stdout.read(length)
+                if not buf:
+                    break
+                if len(buf) != length:
+                    raise RuntimeError("Incomplete decoded frame")
+                yield np.frombuffer(buf, dtype=np.uint8).reshape(height, width, 3).copy()
+            if proc.wait():
+                errors.seek(0)
+                raise RuntimeError(errors.read().decode(errors="replace")[-2000:])
+        try:
+            yield read()
+        finally:
+            _stop(proc)
+            proc.stdout.close()
+
+
+def normalize(detections, width, height, options):
+    result = []
+    for d in detections:
+        label, score = d["class"], float(d["score"])
+        if label not in options.classes or not math.isfinite(score) or score < options.threshold:
+            continue
+        x, y, w, h = map(float, d["box"])
+        if not all(map(math.isfinite, (x, y, w, h))) or w <= 0 or h <= 0:
+            continue
+        m = options.margin
+        box = (max(0., (x-w*m)/width), max(0., (y-h*m)/height),
+               min(1., (x+w*(1+m))/width), min(1., (y+h*(1+m))/height))
+        if box[2] > box[0] and box[3] > box[1]:
+            result.append((label, box))
+    return result
+
+
+def overlap(a, b):
+    return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
+
+
+def union(a, b):
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+
+
+def build_masks(hits, total, options):
+    """Conservative temporal tracking: hold nearby boxes and bridge matched
+    moving regions across short detection gaps. No identity/optical-flow claim."""
+    masks = {}
+    pad = max(options.hold_frames, options.stride-1)
+    previous = {}
+    for i, boxes in sorted(hits.items()):
+        for label, box in boxes:
+            for j in range(max(0, i-pad), min(total, i+pad+1)):
+                masks.setdefault(j, set()).add(box)
+            for old_i, old_box in previous.get(label, []):
+                if 0 < i-old_i <= 2*pad+options.stride and overlap(old_box, box):
+                    for j in range(old_i, i+1):
+                        masks.setdefault(j, set()).add(union(old_box, box))
+        for label in {label for label, _ in boxes}:
+            previous[label] = [(i, box) for name, box in boxes if name == label]
+    return {i: sorted(boxes) for i, boxes in sorted(masks.items())}
+
+
+def spans(masks):
+    result = []
+    for i in sorted(masks):
+        if result and result[-1][1] == i:
+            result[-1] = (result[-1][0], i+1)
+        else:
+            result.append((i, i+1))
+    return result
+
+
+def obscure(frame, boxes, style):
+    import numpy as np
+    height, width = frame.shape[:2]
+    for x1, y1, x2, y2 in boxes:
+        x1, y1 = math.floor(x1*width), math.floor(y1*height)
+        x2, y2 = min(width, math.ceil(x2*width)), min(height, math.ceil(y2*height))
+        roi = frame[y1:y2, x1:x2]
+        if not roi.size:
+            continue
+        if style == "black":
+            roi[:] = 0
+        elif style == "pixelate":
+            # At most 5 x 5 color blocks, even at UHD resolution.
+            for y in np.array_split(np.arange(roi.shape[0]), min(5, roi.shape[0])):
+                for x in np.array_split(np.arange(roi.shape[1]), min(5, roi.shape[1])):
+                    block = roi[y[0]:y[-1]+1, x[0]:x[-1]+1]
+                    block[:] = block.mean(axis=(0, 1))
+        else:
+            # Strong regional blur; small regions become opaque average color.
+            try:
+                import cv2
+            except ImportError:
+                roi[:] = roi.mean(axis=(0, 1))
+            else:
+                sigma = max(8., max(roi.shape[:2]) / 3)
+                roi[:] = cv2.GaussianBlur(roi.copy(), (0, 0), sigmaX=sigma, sigmaY=sigma)
+    return frame
+
+
+@contextmanager
+def encoder(path, info, ffmpeg):
+    with tempfile.TemporaryFile() as errors:
+        p = subprocess.Popen([ffmpeg, "-nostdin", "-v", "error", "-y", "-f", "rawvideo",
+            "-pix_fmt", "bgr24", "-s", f'{info["width"]}x{info["height"]}',
+            "-r", info["fps"], "-i", "-", "-an", "-c:v", "libx264", "-preset", "veryfast",
+            "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(path)],
+            stdin=subprocess.PIPE, stderr=errors, creationflags=CREATE_FLAGS)
+        try:
+            yield p.stdin
+            p.stdin.close()
+            if p.wait():
+                errors.seek(0)
+                raise RuntimeError(errors.read().decode(errors="replace")[-2000:])
+        finally:
+            _stop(p)
+            if not p.stdin.closed:
+                p.stdin.close()
+
+
+def _make_detector(options):
+    from nudenet import NudeDetector
+    if options.model_path:
+        return NudeDetector(model_path=options.model_path, inference_resolution=options.resolution)
+    return NudeDetector()
+
+
+def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ffmpeg",
+                  ffprobe="ffprobe", progress=lambda phase, done, total: None,
+                  cancelled=lambda: False):
+    source, cache = Path(source).resolve(strict=True), Path(cache).resolve()
+    if not source.is_file():
+        raise ValueError("Select a video file")
+    cache.mkdir(parents=True, exist_ok=True)
+    initial = _stat(source)
+    progress("hashing", 0, 0)
+    source_hash = digest_file(source, cancelled)
+    model_hash = digest_file(Path(options.model_path), cancelled) if options.model_path else ""
+    # Include implementation options and model bytes/version in the cache key.
+    if detector is None:
+        from importlib.metadata import version
+        model_id = "nudenet-" + version("nudenet") + ":" + model_hash
+    else:
+        # Injected detectors are for development/tests only. Don't reuse their cache.
+        model_id = "injected:" + os.urandom(16).hex()
+    key = hashlib.sha256(json.dumps([SCHEMA, source_hash, asdict(options), model_id], sort_keys=True).encode()).hexdigest()
+    dest = cache / key
+    manifest = dest / "manifest.json"
+    if manifest.is_file():
+        report = json.loads(manifest.read_text())
+        if report.get("complete") and all(
+            (dest / c["file"]).is_file() and digest_file(dest / c["file"], cancelled) == c["sha256"]
+            for c in report["clips"]
+        ) and _stat(source) == initial:
+            progress("cached", 1, 1)
+            return manifest
+        raise RuntimeError("Existing cache entry is incomplete/corrupt; remove it before retrying")
+    _check(cancelled)
+    info, pts = probe(source, ffprobe)
+    total = info["frame_count"]
+    if _stat(source) != initial:
+        raise RuntimeError("Source changed during analysis")
+    detector = detector if detector is not None else _make_detector(options)
+    sw = max(2, round(info["width"] * min(1., 640/max(info["width"], info["height"]))))
+    sh = max(2, round(info["height"] * min(1., 640/max(info["width"], info["height"]))))
+    hits = {}
+    count = 0
+    with decoded(source, sw, sh, ffmpeg) as frames:
+        for i, frame in enumerate(frames):
+            _check(cancelled)
+            count += 1
+            if i % options.stride == 0:
+                boxes = normalize(detector.detect(frame), sw, sh, options)
+                if boxes:
+                    hits[i] = boxes
+            if i % 30 == 0:
+                progress("detecting", count, total)
+    if count != total:
+        raise RuntimeError("Probe/decode frame count mismatch")
+    masks = build_masks(hits, total, options)
+    fps = Fraction(info["fps"])
+    tb = Fraction(info["time_base"])
+    ranges = spans(masks)
+    clips = []
+    progress("rendering", 0, total)
+    # Atomic publication: interrupted jobs never look complete.
+    with tempfile.TemporaryDirectory(prefix=".video-job-", dir=cache) as tmp:
+        stage = Path(tmp) / "entry"
+        stage.mkdir()
+        if ranges:
+            from contextlib import ExitStack
+            ranges_iter = iter(ranges)
+            current = next(ranges_iter, None)
+            count = 0
+            with decoded(source, info["width"], info["height"], ffmpeg) as frames, ExitStack() as clip_stack:
+                for i, frame in enumerate(frames):
+                    _check(cancelled)
+                    count += 1
+                    if current:
+                        start, end = current
+                        if i == start:
+                            filename = f"clip-{start:09d}.mp4"
+                            writer = clip_stack.enter_context(encoder(stage / filename, info, ffmpeg))
+                        if start <= i < end:
+                            writer.write(obscure(frame, masks[i], options.style).tobytes())
+                        if i == end-1:
+                            clip_stack.close()
+                            actual = probe(stage / filename, ffprobe)[0]["frame_count"]
+                            if actual != end-start:
+                                raise RuntimeError("Replacement clip frame count mismatch")
+                            clips.append({"file": filename, "sha256": digest_file(stage / filename, cancelled),
+                                "start_frame": start, "end_frame_exclusive": end,
+                                "start_pts": pts[start], "end_pts_exclusive": pts[end] if end < total else None,
+                                "start_seconds": float((pts[start]-pts[0])*tb),
+                                "duration_seconds": float(Fraction(end-start, 1)/fps)})
+                            current = next(ranges_iter, None)
+                    if i % 30 == 0:
+                        progress("rendering", count, total)
+            if count != total or current is not None:
+                raise RuntimeError("Incomplete replacement render")
+        _check(cancelled)
+        if _stat(source) != initial or digest_file(source, cancelled) != source_hash:
+            raise RuntimeError("Source changed during processing")
+        report = {"schema": SCHEMA, "complete": True, "reviewed": False,
+                  "source_sha256": source_hash, "source_stat": initial,
+                  "model": model_id, "options": asdict(options), "video": info,
+                  "detected_frames": len(hits), "masks": masks, "clips": clips,
+                  "splice_ready": False, "audio": "original unchanged; clips are video-only"}
+        (stage / "manifest.json").write_text(json.dumps(report, separators=(",", ":")), encoding="utf-8")
+        _check(cancelled)
+        if dest.exists():
+            raise RuntimeError("Another job created this cache entry; retry")
+        stage.rename(dest)
+    progress("complete", total, total)
+    return manifest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source")
+    parser.add_argument("--cache", required=True)
+    parser.add_argument("--resolution", type=int, default=320)
+    parser.add_argument("--model-path", default="")
+    parser.add_argument("--threshold", type=float, default=.30)
+    parser.add_argument("--stride", type=int, default=1)
+    parser.add_argument("--style", choices=["blur","pixelate","black"], default="blur")
+    args = parser.parse_args()
+    options = Options(resolution=args.resolution, model_path=args.model_path,
+                      threshold=args.threshold, stride=args.stride, style=args.style)
+    print(process_video(args.source, args.cache, options,
+          progress=lambda phase, done, total: print(phase, done, total, flush=True)))
+
+
+if __name__ == "__main__":
+    main()
