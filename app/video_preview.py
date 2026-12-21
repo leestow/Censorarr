@@ -33,7 +33,10 @@ def validate_manifest(source, manifest, ffprobe, cancelled):
     masks={int(i):boxes for i,boxes in report["masks"].items()}
     if len(masks)!=len(report["masks"]) or any(not boxes or i<0 or i>=len(pts) for i,boxes in masks.items()):
         raise ValueError("Invalid manifest mask intervals")
-    if [(c["start_frame"],c["end_frame_exclusive"]) for c in clips]!=video.spans(masks):
+    gap=report.get("clip_gap_frames",0)
+    if type(gap) is not int or not 0<=gap<=round(5*float(Fraction(info["fps"]))):
+        raise ValueError("Invalid replacement clip merge gap")
+    if [(c["start_frame"],c["end_frame_exclusive"]) for c in clips]!=video.render_windows(video.spans(masks),gap):
         raise ValueError("Replacement clips do not exactly cover the recorded mask intervals")
     verified=[]
     for c in clips:

@@ -50,6 +50,7 @@ class Options:
     render_mode: str = "sequential"
     low_light: bool = False
     rotated_detection: bool = False
+    clip_gap_seconds: float = 0.
 
     def __post_init__(self):
         if self.resolution not in (320, 640) or (self.resolution == 640 and not self.model_path):
@@ -68,6 +69,8 @@ class Options:
             raise ValueError("TensorRT requires an explicit ONNX model path")
         if self.fast_preprocess and not self.fast_postprocess:
             raise ValueError("Fast preprocessing requires --fast-postprocess")
+        if not 0 <= self.clip_gap_seconds <= 5:
+            raise ValueError("Clip merge gap must be between 0 and 5 seconds")
         if self.render_mode not in ("sequential", "seek"):
             raise ValueError("Invalid render mode")
         if self.decoder not in ("cpu", "nvdec"):
@@ -512,6 +515,8 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
         key_options.pop("low_light")
     if not options.rotated_detection:
         key_options.pop("rotated_detection")
+    if not options.clip_gap_seconds:
+        key_options.pop("clip_gap_seconds")
     if options.fast_postprocess and options.threshold<.25:
         key_options["low_confidence_postprocess_version"]=1
     key = hashlib.sha256(json.dumps([SCHEMA, source_hash, key_options, model_id], sort_keys=True).encode()).hexdigest()
@@ -575,7 +580,8 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
     detection_seconds = time.perf_counter() - detecting_started
     fps = Fraction(info["fps"])
     tb = Fraction(info["time_base"])
-    ranges = spans(masks)
+    clip_gap_frames=round(options.clip_gap_seconds*float(fps))
+    ranges = render_windows(spans(masks),clip_gap_frames)
     clips = []
     progress("rendering", 0, total)
     rendering_started = time.perf_counter()
@@ -601,7 +607,7 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
                             filename = f"clip-{start:09d}.mp4"
                             writer = clip_stack.enter_context(encoder(stage / filename, info, ffmpeg, options.encoder))
                         if start <= i < end:
-                            writer.write(obscure(frame, masks[i], options.style).tobytes())
+                            writer.write(obscure(frame, masks.get(i,[]), options.style).tobytes())
                         if i == end-1:
                             clip_stack.close()
                             actual = probe(stage / filename, ffprobe)[0]["frame_count"]
@@ -630,6 +636,7 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
                   "detected_frames": len(hits), "masked_frames": len(masks), "masks": masks, "clips": clips,
                   "execution_providers": active_providers, "replacement_encoder": options.encoder,
                   "video_decoder": options.decoder, "render_mode": options.render_mode,
+                  "clip_gap_frames": clip_gap_frames,
                   "render_decoded_frames": count if ranges else 0,
                   "scan_profile": {"decode_wait_seconds": round(scan_decode_wait,3),
                                    "detect_pipeline_seconds": round(scan_detect,3),
@@ -666,6 +673,7 @@ def main():
     parser.add_argument("--margin", type=float, default=.20)
     parser.add_argument("--device", choices=["cpu","cuda","tensorrt"], default="cpu")
     parser.add_argument("--encoder", choices=["cpu","nvenc"], default="cpu")
+    parser.add_argument("--clip-gap-seconds", type=float, default=0., help="Merge nearby clips, keeping originally unmasked frames clear")
     parser.add_argument("--render-mode", choices=["sequential","seek"], default="sequential", help="Seek only to flagged windows with source timestamp verification")
     parser.add_argument("--decoder", choices=["cpu","nvdec"], default="cpu", help="Optional NVIDIA hardware decoding; frames returned to system memory")
     parser.add_argument("--batch-size", type=int, default=1, help="Batch overlapping crops on the model (requires --tiles)")
@@ -680,7 +688,7 @@ def main():
                       margin=args.margin, device=args.device, encoder=args.encoder,
                       batch_size=args.batch_size, fast_postprocess=args.fast_postprocess, decoder=args.decoder,
                       fast_preprocess=args.fast_preprocess, render_mode=args.render_mode, low_light=args.low_light,
-                      rotated_detection=args.rotated_detection)
+                      rotated_detection=args.rotated_detection, clip_gap_seconds=args.clip_gap_seconds)
     started = time.perf_counter()
     manifest = process_video(args.source, args.cache, options,
           progress=lambda phase, done, total: print(phase, done, total, flush=True))

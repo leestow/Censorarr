@@ -220,3 +220,20 @@ and increase inference cost. `--fast-postprocess --threshold 0.15` also
 allows detections below NudeNet's usual internal .25 NMS score floor.
 This may substantially increase false positives. Recheck the whole
 preview; neither augmentation nor increased padding guarantees coverage.
+
+### Consolidate replacement clips without changing censorship
+
+Use `--clip-gap-seconds 1.0` during scanning to merge replacement clip
+intervals separated by brief gaps. Only frames with stored masks are blurred;
+clean frames between them are copied into the replacement clip unblurred
+(the video is re-encoded). This avoids repeated FFmpeg/encoder startup and
+verification for many short clips. The manifest's `clip_gap_frames` records
+how the replacement ranges were grouped.
+
+To try it on an already scanned video without rerunning the detector:
+
+    python app/video_repack.py source.mp4 --manifest /path/to/manifest.json --cache /path/to/repacked-cache --gap-seconds 1.0 --encoder nvenc
+
+The new manifest retains existing mask coordinates and detection counts;
+its scan profile reports zero new inference calls. Original clips and source
+are untouched. This optimization cannot repair missed detections by itself.

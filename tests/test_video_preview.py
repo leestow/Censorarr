@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"app"))
 import video_censor as video
 from video_preview import create_preview
+from video_repack import repack
 
 
 class Detector:
@@ -57,6 +58,37 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(src.read_bytes(),original)
             with self.assertRaisesRegex(ValueError,"existing files"):
                 create_preview(src,m,output)
+
+    def test_repack_merges_without_blurring_clean_gap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            src,m,original=self.make(root)
+            old=json.loads(m.read_text())
+            self.assertEqual(len(old["clips"]),2)
+            new_manifest=repack(src,m,root/"repack",gap_seconds=1)
+            new=json.loads(new_manifest.read_text())
+            self.assertEqual(new["masks"],old["masks"])
+            self.assertEqual(len(new["clips"]),1)
+            self.assertEqual(new["scan_profile"]["inference_calls"],0)
+            output=create_preview(src,new_manifest,root/"repacked-preview.mp4")
+            with video.decoded(output,96,64) as frames:
+                result=list(frames)
+            self.assertLess(result[8].mean(),4)
+            self.assertGreater(result[14].mean(),30)
+            self.assertLess(result[20].mean(),4)
+            self.assertEqual(src.read_bytes(),original)
+
+    def test_scan_merges_without_adding_masks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            src,m,_=self.make(root)
+            merged=video.process_video(src,root/"cache",video.Options(style="black",hold_frames=0,
+                clip_gap_seconds=1,render_mode="seek"),detector=Detector())
+            old=json.loads(m.read_text())
+            new=json.loads(merged.read_text())
+            self.assertEqual(old["masks"],new["masks"])
+            self.assertEqual(len(new["clips"]),1)
+            create_preview(src,merged,root/"merged-preview.mp4")
 
     def test_corrupt_clip_and_source_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
