@@ -70,6 +70,35 @@ def detect_tiled(detector, frame, options, normalize, cancelled=lambda:False):
     return merge_regions(output)
 
 
+def detect_frame(detector, frame, options, normalize, cancelled=lambda:False):
+    """Optional exposure augmentation; infer on both views, render originals."""
+    def run(image):
+        if cancelled():
+            raise InterruptedError("Video processing cancelled")
+        if options.tiles:
+            return detect_tiled(detector,image,options,normalize,cancelled)
+        h,w=image.shape[:2]
+        return normalize(detector.detect(image),w,h,options)
+    result=run(frame)
+    enhanced=frame
+    if options.low_light:
+        import cv2
+        import numpy as np
+        lut=np.rint(255*(np.arange(256,dtype=np.float32)/255)**.55).astype(np.uint8)
+        enhanced=cv2.LUT(frame,lut)
+        result=merge_regions(result+run(enhanced))
+    if options.rotated_detection:
+        import cv2
+        # Rotated views help detect sideways poses. Map all coordinates back
+        # to the original orientation before tracking and rendering.
+        clockwise=run(cv2.rotate(enhanced,cv2.ROTATE_90_CLOCKWISE))
+        counter=run(cv2.rotate(enhanced,cv2.ROTATE_90_COUNTERCLOCKWISE))
+        result=merge_regions(result+
+            [(label,(b[1],1-b[2],b[3],1-b[0])) for label,b in clockwise]+
+            [(label,(1-b[3],b[0],1-b[1],b[2])) for label,b in counter])
+    return result
+
+
 def gray_frame(frame):
     import cv2
     h,w=frame.shape[:2]

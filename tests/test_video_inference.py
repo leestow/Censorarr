@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"app"))
 import numpy as np
-from video_inference import filter_predictions, FastDetector, prepare_batch
+from video_inference import filter_predictions, FastDetector, prepare_batch, low_confidence_predictions
 from video_motion import detect_tiled
 from video_censor import Options, normalize
 
@@ -22,6 +22,18 @@ class InferenceTests(unittest.TestCase):
             args=(0,0,1,1,640,640,640,640)
             self.assertEqual(_postprocess([values],*args),
                              _postprocess([filter_predictions(values)],*args))
+
+    def test_low_confidence_floor(self):
+        raw=np.zeros((1,22,4),np.float32)
+        raw[0,:4,0]=[200,180,50,60]
+        raw[0,7,0]=.19
+        raw[0,:4,1]=[400,350,50,60]
+        raw[0,7,1]=.12
+        meta=(None,1,1,0,0,640,640)
+        result=low_confidence_predictions(raw,meta,640,.15)
+        self.assertEqual(len(result),1)
+        self.assertEqual(result[0]["class"],"FEMALE_BREAST_EXPOSED")
+        self.assertAlmostEqual(result[0]["score"],.19)
 
     def test_batch_maps_same_tiles_as_sequential(self):
         class Fake:

@@ -7,7 +7,7 @@ from unittest.mock import patch
 from types import SimpleNamespace, ModuleType
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"app"))
-from video_motion import tiles, detect_tiled, MotionMasks, flow_box
+from video_motion import tiles, detect_tiled, detect_frame, MotionMasks, flow_box
 from video_censor import Options, normalize, obscure, _make_detector, _trt_options
 
 class MotionTests(unittest.TestCase):
@@ -24,6 +24,31 @@ class MotionTests(unittest.TestCase):
                 return [{"class":"FEMALE_BREAST_EXPOSED","score":.9,"box":[100,100,50,50]}] if self.i==len(boxes) else []
         result=detect_tiled(Fake(),np.zeros((802,1920,3),np.uint8),Options(margin=0),normalize)
         self.assertAlmostEqual(result[0][1][0],(boxes[-1][0]+100)/1920)
+
+    def test_light_augmentation_recovers_detection_without_modifying_original(self):
+        import numpy as np
+        frame=np.full((100,100,3),25,np.uint8)
+        class Fake:
+            def detect(self,frame):
+                return [{"class":"FEMALE_BREAST_EXPOSED","score":.9,"box":[10,10,30,30]}] if frame.mean()>40 else []
+        self.assertFalse(detect_frame(Fake(),frame,Options(),normalize))
+        self.assertTrue(detect_frame(Fake(),frame,Options(low_light=True),normalize))
+        self.assertTrue(np.all(frame==25))
+
+    def test_rotated_detection_maps_back_to_source(self):
+        import numpy as np
+        frame=np.zeros((100,200,3),np.uint8)
+        class Fake:
+            def __init__(self): self.calls=0
+            def detect(self,frame):
+                self.calls+=1
+                if self.calls==2:
+                    return [{"class":"FEMALE_BREAST_EXPOSED","score":.9,"box":[60,40,20,60]}]
+                return []
+        actual=detect_frame(Fake(),frame,Options(rotated_detection=True,margin=0),normalize)
+        self.assertEqual(len(actual),1)
+        for a,b in zip(actual[0][1],(.2,.2,.5,.4)):
+            self.assertAlmostEqual(a,b)
 
     def test_bidirectional_motion_without_union(self):
         # Synthetic frame index used as a deterministic motion observation.

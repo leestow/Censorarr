@@ -48,6 +48,8 @@ class Options:
     decoder: str = "cpu"
     fast_preprocess: bool = False
     render_mode: str = "sequential"
+    low_light: bool = False
+    rotated_detection: bool = False
 
     def __post_init__(self):
         if self.resolution not in (320, 640) or (self.resolution == 640 and not self.model_path):
@@ -471,7 +473,7 @@ def _make_detector(options):
             raise RuntimeError(f"{desired} inference unexpectedly fell back")
     if options.fast_postprocess:
         from video_inference import FastDetector
-        detector = FastDetector(detector,fast_preprocess=options.fast_preprocess)
+        detector = FastDetector(detector,fast_preprocess=options.fast_preprocess,min_confidence=options.threshold)
     return detector
 
 
@@ -506,6 +508,12 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
         key_options.pop("fast_preprocess")
     if options.render_mode=="sequential":
         key_options.pop("render_mode")
+    if not options.low_light:
+        key_options.pop("low_light")
+    if not options.rotated_detection:
+        key_options.pop("rotated_detection")
+    if options.fast_postprocess and options.threshold<.25:
+        key_options["low_confidence_postprocess_version"]=1
     key = hashlib.sha256(json.dumps([SCHEMA, source_hash, key_options, model_id], sort_keys=True).encode()).hexdigest()
     dest = cache / key
     manifest = dest / "manifest.json"
@@ -529,7 +537,7 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
     session = getattr(detector,"onnx_session",None)
     active_providers = session.get_providers() if session is not None else ["injected-test"]
     progress("inference:" + active_providers[0],0,total)
-    from video_motion import MotionMasks, detect_tiled
+    from video_motion import MotionMasks, detect_frame
     scan_size = 1920 if options.tiles else 640
     scale = min(1.,scan_size/max(info["width"],info["height"]))
     sw = max(2,round(info["width"]*scale))
@@ -548,8 +556,7 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
             boxes = []
             stage_started = time.perf_counter()
             if i % options.stride == 0:
-                boxes = (detect_tiled(detector,frame,options,normalize,cancelled) if options.tiles
-                         else normalize(detector.detect(frame),sw,sh,options))
+                boxes = detect_frame(detector,frame,options,normalize,cancelled)
                 if boxes:
                     hits[i] = boxes
             scan_detect += time.perf_counter()-stage_started
@@ -662,6 +669,8 @@ def main():
     parser.add_argument("--render-mode", choices=["sequential","seek"], default="sequential", help="Seek only to flagged windows with source timestamp verification")
     parser.add_argument("--decoder", choices=["cpu","nvdec"], default="cpu", help="Optional NVIDIA hardware decoding; frames returned to system memory")
     parser.add_argument("--batch-size", type=int, default=1, help="Batch overlapping crops on the model (requires --tiles)")
+    parser.add_argument("--rotated-detection", action="store_true", help="Additional 90-degree rotated inference views for sideways poses")
+    parser.add_argument("--low-light", action="store_true", help="Additional inference on exposure-enhanced frames for higher recall")
     parser.add_argument("--fast-preprocess", action="store_true", help="Accelerated BGR preprocessing (requires --fast-postprocess)")
     parser.add_argument("--fast-postprocess", action="store_true", help="Vectorize candidate filtering while preserving NudeNet NMS")
     args = parser.parse_args()
@@ -670,7 +679,8 @@ def main():
                       tiles=args.tiles, tracking=args.tracking, track_frames=args.track_frames,
                       margin=args.margin, device=args.device, encoder=args.encoder,
                       batch_size=args.batch_size, fast_postprocess=args.fast_postprocess, decoder=args.decoder,
-                      fast_preprocess=args.fast_preprocess, render_mode=args.render_mode)
+                      fast_preprocess=args.fast_preprocess, render_mode=args.render_mode, low_light=args.low_light,
+                      rotated_detection=args.rotated_detection)
     started = time.perf_counter()
     manifest = process_video(args.source, args.cache, options,
           progress=lambda phase, done, total: print(phase, done, total, flush=True))

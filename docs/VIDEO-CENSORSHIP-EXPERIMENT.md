@@ -208,3 +208,15 @@ The authenticated Video Censorship page also offers **Generate playback
 preview** for the current completed job. The full preview is kept in that
 cache directory as a separate MP4; delete unwanted review copies to reclaim
 storage. Generating or viewing a preview never sets reviewed or splice_ready.
+
+### Accuracy-first augmentation
+
+For difficult dark or sideways poses, enable `--low-light` and/or
+`--rotated-detection`. These run additional inference on a gamma-enhanced
+view and on both 90-degree orientations, respectively; coordinates are
+mapped back to the unmodified original frame and merged before tracking.
+With both flags the rotated views use the enhanced frame. They are opt-in
+and increase inference cost. `--fast-postprocess --threshold 0.15` also
+allows detections below NudeNet's usual internal .25 NMS score floor.
+This may substantially increase false positives. Recheck the whole
+preview; neither augmentation nor increased padding guarantees coverage.
