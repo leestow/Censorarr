@@ -46,6 +46,9 @@ class InferenceTests(unittest.TestCase):
         frames=[np.zeros((80,120,3),np.uint8),np.full((120,80,3),127,np.uint8)]
         expected=[native.detect(frame) for frame in frames]
         self.assertEqual(fast.detect_batch(frames,batch_size=2),expected)
+        self.assertEqual(fast.profile["inference_calls"],1)
+        self.assertEqual(fast.profile["inference_images"],2)
+        self.assertGreater(fast.profile["inference_seconds"],0)
 
 if __name__=="__main__":
     unittest.main()

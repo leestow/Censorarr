@@ -51,6 +51,9 @@ class VideoTests(unittest.TestCase):
             self.assertTrue(data["complete"])
             self.assertFalse(data["splice_ready"])
             self.assertEqual(data["detected_frames"], 4)
+            self.assertEqual(data["video_decoder"], "cpu")
+            self.assertGreaterEqual(data["scan_profile"]["decode_wait_seconds"],0)
+            self.assertGreaterEqual(data["scan_profile"]["tracking_seconds"],0)
             self.assertEqual(len(data["clips"]), 1)
             clip = data["clips"][0]
             self.assertEqual((clip["start_frame"], clip["end_frame_exclusive"]), (7,14))

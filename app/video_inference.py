@@ -1,4 +1,5 @@
 """Optional acceleration retaining the pinned NudeNet 3.4.2 preprocessing and NMS."""
+import time
 import numpy as np
 
 
@@ -27,6 +28,8 @@ class FastDetector:
         self.input_height=detector.input_height
         self._read_image=_read_image
         self._postprocess=_postprocess
+        self.profile={"preprocess_seconds":0., "inference_seconds":0., "postprocess_seconds":0.,
+                      "inference_calls":0, "inference_images":0}
 
     def detect(self,image):
         return self.detect_batch([image],batch_size=1)[0]
@@ -34,9 +37,16 @@ class FastDetector:
     def detect_batch(self,images,batch_size=4):
         result=[]
         for i in range(0,len(images),batch_size):
+            stage_started=time.perf_counter()
             batch=[self._read_image(img,self.input_width) for img in images[i:i+batch_size]]
             inputs=np.concatenate([meta[0] for meta in batch],axis=0)
+            self.profile["preprocess_seconds"]+=time.perf_counter()-stage_started
+            stage_started=time.perf_counter()
             outputs=self.onnx_session.run(None,{self.input_name:inputs})
+            self.profile["inference_seconds"]+=time.perf_counter()-stage_started
+            self.profile["inference_calls"]+=1
+            self.profile["inference_images"]+=len(batch)
+            stage_started=time.perf_counter()
             if len(outputs)!=1 or outputs[0].shape[0]!=len(batch):
                 raise RuntimeError("Unexpected model output batch size")
             for j,meta in enumerate(batch):
@@ -44,4 +54,5 @@ class FastDetector:
                 filtered=filter_predictions(outputs[0][j:j+1])
                 result.append(self._postprocess([filtered],xpad,ypad,xr,yr,w,h,
                                                 self.input_width,self.input_height))
+            self.profile["postprocess_seconds"]+=time.perf_counter()-stage_started
         return result

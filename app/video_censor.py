@@ -44,6 +44,7 @@ class Options:
     encoder: str = "cpu"
     batch_size: int = 1
     fast_postprocess: bool = False
+    decoder: str = "cpu"
 
     def __post_init__(self):
         if self.resolution not in (320, 640) or (self.resolution == 640 and not self.model_path):
@@ -58,6 +59,8 @@ class Options:
             raise ValueError("Invalid tracking mode or maximum tracking frames")
         if self.device not in ("cpu", "cuda") or self.encoder not in ("cpu", "nvenc"):
             raise ValueError("Invalid inference device or encoder")
+        if self.decoder not in ("cpu", "nvdec"):
+            raise ValueError("Invalid video decoder")
         if not 1 <= self.batch_size <= 8 or (self.batch_size > 1 and not self.tiles):
             raise ValueError("Batch size must be 1–8; batching requires tiled detection")
 
@@ -133,10 +136,11 @@ def _stop(proc):
 
 
 @contextmanager
-def decoded(source, width, height, ffmpeg="ffmpeg"):
+def decoded(source, width, height, ffmpeg="ffmpeg", decoder="cpu"):
     import numpy as np
+    decode_args = ["-hwaccel", "cuda"] if decoder == "nvdec" else []
     with tempfile.TemporaryFile() as errors:
-        proc = subprocess.Popen([ffmpeg, "-nostdin", "-v", "error", "-noautorotate", "-i", str(source),
+        proc = subprocess.Popen([ffmpeg, "-nostdin", "-v", "error", "-noautorotate", *decode_args, "-i", str(source),
             "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", f"scale={width}:{height}",
             "-fps_mode", "passthrough", "-pix_fmt", "bgr24", "-f", "rawvideo", "-"],
             stdout=subprocess.PIPE, stderr=errors, creationflags=CREATE_FLAGS)
@@ -361,6 +365,8 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
         key_options.pop("batch_size")
     if not options.fast_postprocess:
         key_options.pop("fast_postprocess")
+    if options.decoder == "cpu":
+        key_options.pop("decoder")
     key = hashlib.sha256(json.dumps([SCHEMA, source_hash, key_options, model_id], sort_keys=True).encode()).hexdigest()
     dest = cache / key
     manifest = dest / "manifest.json"
@@ -391,23 +397,33 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
     hits = {}
     count = 0
     detecting_started = time.perf_counter()
-    with decoded(source, sw, sh, ffmpeg) as frames:
+    scan_decode_wait = scan_detect = scan_tracking = 0.
+    next_frame_started = time.perf_counter()
+    with decoded(source, sw, sh, ffmpeg, options.decoder) as frames:
         for i, frame in enumerate(frames):
+            scan_decode_wait += time.perf_counter()-next_frame_started
             _check(cancelled)
             count += 1
             boxes = []
+            stage_started = time.perf_counter()
             if i % options.stride == 0:
                 boxes = (detect_tiled(detector,frame,options,normalize,cancelled) if options.tiles
                          else normalize(detector.detect(frame),sw,sh,options))
                 if boxes:
                     hits[i] = boxes
+            scan_detect += time.perf_counter()-stage_started
+            stage_started = time.perf_counter()
             if motion is not None:
                 motion.add(i,frame,boxes)
+            scan_tracking += time.perf_counter()-stage_started
             if i % 30 == 0:
                 progress("detecting", count, total)
+            next_frame_started = time.perf_counter()
     if count != total:
         raise RuntimeError("Probe/decode frame count mismatch")
+    stage_started = time.perf_counter()
     masks = motion.result() if motion is not None else build_masks(hits, total, options)
+    scan_tracking += time.perf_counter()-stage_started
     detection_seconds = time.perf_counter() - detecting_started
     fps = Fraction(info["fps"])
     tb = Fraction(info["time_base"])
@@ -415,6 +431,7 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
     clips = []
     progress("rendering", 0, total)
     rendering_started = time.perf_counter()
+    render_decode_wait = 0.
     # Atomic publication: interrupted jobs never look complete.
     with tempfile.TemporaryDirectory(prefix=".video-job-", dir=cache) as tmp:
         stage = Path(tmp) / "entry"
@@ -424,8 +441,10 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
             ranges_iter = iter(ranges)
             current = next(ranges_iter, None)
             count = 0
-            with decoded(source, info["width"], info["height"], ffmpeg) as frames, ExitStack() as clip_stack:
+            next_frame_started = time.perf_counter()
+            with decoded(source, info["width"], info["height"], ffmpeg, options.decoder) as frames, ExitStack() as clip_stack:
                 for i, frame in enumerate(frames):
+                    render_decode_wait += time.perf_counter()-next_frame_started
                     _check(cancelled)
                     count += 1
                     if current:
@@ -448,6 +467,7 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
                             current = next(ranges_iter, None)
                     if i % 30 == 0:
                         progress("rendering", count, total)
+                    next_frame_started = time.perf_counter()
             if count != total or current is not None:
                 raise RuntimeError("Incomplete replacement render")
         _check(cancelled)
@@ -459,6 +479,13 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
                   "model": model_id, "options": asdict(options), "video": info,
                   "detected_frames": len(hits), "masked_frames": len(masks), "masks": masks, "clips": clips,
                   "execution_providers": active_providers, "replacement_encoder": options.encoder,
+                  "video_decoder": options.decoder,
+                  "scan_profile": {"decode_wait_seconds": round(scan_decode_wait,3),
+                                   "detect_pipeline_seconds": round(scan_detect,3),
+                                   "tracking_seconds": round(scan_tracking,3),
+                                   "other_seconds": round(max(0.,detection_seconds-scan_decode_wait-scan_detect-scan_tracking),3),
+                                   "render_decode_wait_seconds": round(render_decode_wait,3),
+                                   **{k:round(v,3) for k,v in getattr(detector,"profile",{}).items()}},
                   "timings_seconds": {"detect_and_track": round(detection_seconds,3),
                                       "render_and_verify": round(rendering_seconds,3),
                                       "total_before_publish": round(time.perf_counter()-started,3)},
@@ -488,6 +515,7 @@ def main():
     parser.add_argument("--margin", type=float, default=.20)
     parser.add_argument("--device", choices=["cpu","cuda"], default="cpu")
     parser.add_argument("--encoder", choices=["cpu","nvenc"], default="cpu")
+    parser.add_argument("--decoder", choices=["cpu","nvdec"], default="cpu", help="Optional NVIDIA hardware decoding; frames returned to system memory")
     parser.add_argument("--batch-size", type=int, default=1, help="Batch overlapping crops on the model (requires --tiles)")
     parser.add_argument("--fast-postprocess", action="store_true", help="Vectorize candidate filtering while preserving NudeNet NMS")
     args = parser.parse_args()
@@ -495,7 +523,7 @@ def main():
                       threshold=args.threshold, stride=args.stride, style=args.style,
                       tiles=args.tiles, tracking=args.tracking, track_frames=args.track_frames,
                       margin=args.margin, device=args.device, encoder=args.encoder,
-                      batch_size=args.batch_size, fast_postprocess=args.fast_postprocess)
+                      batch_size=args.batch_size, fast_postprocess=args.fast_postprocess, decoder=args.decoder)
     started = time.perf_counter()
     manifest = process_video(args.source, args.cache, options,
           progress=lambda phase, done, total: print(phase, done, total, flush=True))

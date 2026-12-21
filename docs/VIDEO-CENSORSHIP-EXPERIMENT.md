@@ -135,3 +135,20 @@ does not support batching or GPU memory is insufficient, retry with
 with the original every-frame baseline; numerical differences between batched
 and unbatched GPU inference may still change detections. The implementation
 does not convert weights to FP16 or change detection thresholds.
+
+### Hardware decode and profiling
+
+The CLI has an opt-in `--decoder nvdec` setting. This requests CUDA video
+decoding in FFmpeg for both passes; decoded frames still return to CPU memory
+for OpenCV, inference preprocessing and blur compositing. It is not a zero-copy
+pipeline. Retry with `--decoder cpu` if the codec or GPU is unsupported. Compare
+the masks and timestamps to the CPU decoder before relying on hardware decoding.
+
+New manifests include `scan_profile`: time awaiting decoded frames, detection
+(including tiled inference), motion tracking, and render decode wait. With
+`--fast-postprocess`, the detection stage additionally reports preprocessing,
+ONNX session runtime (including transfers and synchronization), postprocessing,
+model calls and input images. Decode wait is time blocked by the reader, not
+total FFmpeg compute time, because FFmpeg runs concurrently. To profile an
+existing option combination, use a separate benchmark cache directory; older
+cached manifests are reused unchanged.
