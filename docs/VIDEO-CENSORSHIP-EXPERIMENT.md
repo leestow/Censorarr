@@ -152,3 +152,12 @@ model calls and input images. Decode wait is time blocked by the reader, not
 total FFmpeg compute time, because FFmpeg runs concurrently. To profile an
 existing option combination, use a separate benchmark cache directory; older
 cached manifests are reused unchanged.
+
+For additional CPU preprocessing acceleration, combine
+`--fast-preprocess --fast-postprocess`. The optimized path prepares the
+float32 NCHW input batch directly and avoids full-size square padding when an
+odd integer downsample lands exactly on source pixel centers. It preserves
+the pinned NudeNet 3.4.2 BGR transform, padding, interpolation and normalization
+for uint8 three-channel video. Tests compare model inputs exactly on varied
+synthetic frame sizes and crops; verify on the target platform before relying
+on it. It is disabled by default.

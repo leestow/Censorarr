@@ -18,14 +18,50 @@ def filter_predictions(output):
     return candidates
 
 
+def prepare_batch(images,resolution):
+    """Equivalent to NudeNet 3.4.2 _read_image for 8-bit BGR video frames.
+
+    The upstream RGBA2BGR transform on three-channel input and its blob's
+    swapRB cancel each other. Preserve its top-left anchored square padding,
+    INTER_LINEAR resize, float32 normalization and metadata.
+    """
+    import cv2
+    inputs=np.empty((len(images),3,resolution,resolution),dtype=np.float32)
+    metadata=[]
+    for i,image in enumerate(images):
+        if image.ndim!=3 or image.shape[2]!=3 or image.dtype!=np.uint8:
+            raise ValueError("Fast video preprocessing requires uint8 BGR frames")
+        h,w=image.shape[:2]
+        side=max(h,w)
+        metadata.append((None,side/w,side/h,side-w,side-h,w,h))
+        factor=side//resolution
+        # For an odd integer downsample, linear interpolation lands exactly
+        # on pixel centers. Sample those centers before padding, avoiding a
+        # full-sized square allocation for wide video frames.
+        if side%resolution==0 and factor%2==1:
+            sampled=image[factor//2::factor,factor//2::factor]
+            sh,sw=sampled.shape[:2]
+            inputs[i].fill(0)
+            np.multiply(sampled.transpose(2,0,1),np.float32(1/255),
+                        out=inputs[i,:,:sh,:sw],dtype=np.float32)
+        else:
+            padded=(cv2.copyMakeBorder(image,0,side-h,0,side-w,cv2.BORDER_CONSTANT)
+                    if h!=w else image)
+            resized=cv2.resize(padded,(resolution,resolution),interpolation=cv2.INTER_LINEAR)
+            np.multiply(resized.transpose(2,0,1),np.float32(1/255),
+                        out=inputs[i],dtype=np.float32)
+    return inputs,metadata
+
+
 class FastDetector:
     """Use the same pinned package's transform and postprocess after filtering."""
-    def __init__(self, detector):
+    def __init__(self, detector, fast_preprocess=False):
         from nudenet.nudenet import _read_image, _postprocess
         self.onnx_session=detector.onnx_session
         self.input_name=detector.input_name
         self.input_width=detector.input_width
         self.input_height=detector.input_height
+        self.fast_preprocess=fast_preprocess
         self._read_image=_read_image
         self._postprocess=_postprocess
         self.profile={"preprocess_seconds":0., "inference_seconds":0., "postprocess_seconds":0.,
@@ -38,8 +74,11 @@ class FastDetector:
         result=[]
         for i in range(0,len(images),batch_size):
             stage_started=time.perf_counter()
-            batch=[self._read_image(img,self.input_width) for img in images[i:i+batch_size]]
-            inputs=np.concatenate([meta[0] for meta in batch],axis=0)
+            if self.fast_preprocess:
+                inputs,batch=prepare_batch(images[i:i+batch_size],self.input_width)
+            else:
+                batch=[self._read_image(img,self.input_width) for img in images[i:i+batch_size]]
+                inputs=np.concatenate([meta[0] for meta in batch],axis=0)
             self.profile["preprocess_seconds"]+=time.perf_counter()-stage_started
             stage_started=time.perf_counter()
             outputs=self.onnx_session.run(None,{self.input_name:inputs})

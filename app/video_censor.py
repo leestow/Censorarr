@@ -45,6 +45,7 @@ class Options:
     batch_size: int = 1
     fast_postprocess: bool = False
     decoder: str = "cpu"
+    fast_preprocess: bool = False
 
     def __post_init__(self):
         if self.resolution not in (320, 640) or (self.resolution == 640 and not self.model_path):
@@ -59,6 +60,8 @@ class Options:
             raise ValueError("Invalid tracking mode or maximum tracking frames")
         if self.device not in ("cpu", "cuda") or self.encoder not in ("cpu", "nvenc"):
             raise ValueError("Invalid inference device or encoder")
+        if self.fast_preprocess and not self.fast_postprocess:
+            raise ValueError("Fast preprocessing requires --fast-postprocess")
         if self.decoder not in ("cpu", "nvdec"):
             raise ValueError("Invalid video decoder")
         if not 1 <= self.batch_size <= 8 or (self.batch_size > 1 and not self.tiles):
@@ -336,7 +339,7 @@ def _make_detector(options):
         raise RuntimeError("This ONNX model has a fixed batch dimension; use --batch-size 1")
     if options.fast_postprocess:
         from video_inference import FastDetector
-        detector = FastDetector(detector)
+        detector = FastDetector(detector,fast_preprocess=options.fast_preprocess)
     return detector
 
 
@@ -367,6 +370,8 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
         key_options.pop("fast_postprocess")
     if options.decoder == "cpu":
         key_options.pop("decoder")
+    if not options.fast_preprocess:
+        key_options.pop("fast_preprocess")
     key = hashlib.sha256(json.dumps([SCHEMA, source_hash, key_options, model_id], sort_keys=True).encode()).hexdigest()
     dest = cache / key
     manifest = dest / "manifest.json"
@@ -517,13 +522,15 @@ def main():
     parser.add_argument("--encoder", choices=["cpu","nvenc"], default="cpu")
     parser.add_argument("--decoder", choices=["cpu","nvdec"], default="cpu", help="Optional NVIDIA hardware decoding; frames returned to system memory")
     parser.add_argument("--batch-size", type=int, default=1, help="Batch overlapping crops on the model (requires --tiles)")
+    parser.add_argument("--fast-preprocess", action="store_true", help="Accelerated BGR preprocessing (requires --fast-postprocess)")
     parser.add_argument("--fast-postprocess", action="store_true", help="Vectorize candidate filtering while preserving NudeNet NMS")
     args = parser.parse_args()
     options = Options(resolution=args.resolution, model_path=args.model_path,
                       threshold=args.threshold, stride=args.stride, style=args.style,
                       tiles=args.tiles, tracking=args.tracking, track_frames=args.track_frames,
                       margin=args.margin, device=args.device, encoder=args.encoder,
-                      batch_size=args.batch_size, fast_postprocess=args.fast_postprocess, decoder=args.decoder)
+                      batch_size=args.batch_size, fast_postprocess=args.fast_postprocess, decoder=args.decoder,
+                      fast_preprocess=args.fast_preprocess)
     started = time.perf_counter()
     manifest = process_video(args.source, args.cache, options,
           progress=lambda phase, done, total: print(phase, done, total, flush=True))
