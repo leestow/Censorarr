@@ -161,3 +161,16 @@ the pinned NudeNet 3.4.2 BGR transform, padding, interpolation and normalization
 for uint8 three-channel video. Tests compare model inputs exactly on varied
 synthetic frame sizes and crops; verify on the target platform before relying
 on it. It is disabled by default.
+
+
+### Experimental TensorRT backend
+
+On systems with a compatible TensorRT runtime, use `--device tensorrt`
+with the original FP32 ONNX model, `--batch-size 4`, and the existing fast
+processing options. ORT uses TensorRT FP16 with CUDA/CPU partition fallback,
+and fails if the requested provider is not registered first after warmup.
+This does not prove every node runs in TensorRT. The first run may spend
+minutes building the engine; when the installed runtime and GPU identity can
+be determined, the engine is cached below the model directory. Delete only
+the applicable engine cache if it becomes stale; use a separate video cache
+for warm-run benchmarking. Validate frame masks against the FP32 baseline.

@@ -58,8 +58,10 @@ class Options:
             raise ValueError("Invalid censor style or selected classes")
         if self.tracking not in ("hold", "flow") or not 1 <= self.track_frames <= 60:
             raise ValueError("Invalid tracking mode or maximum tracking frames")
-        if self.device not in ("cpu", "cuda") or self.encoder not in ("cpu", "nvenc"):
+        if self.device not in ("cpu", "cuda", "tensorrt") or self.encoder not in ("cpu", "nvenc"):
             raise ValueError("Invalid inference device or encoder")
+        if self.device == "tensorrt" and not self.model_path:
+            raise ValueError("TensorRT requires an explicit ONNX model path")
         if self.fast_preprocess and not self.fast_postprocess:
             raise ValueError("Fast preprocessing requires --fast-postprocess")
         if self.decoder not in ("cpu", "nvdec"):
@@ -288,34 +290,69 @@ def encoder(path, info, ffmpeg, mode="cpu"):
 _DLL_DIRECTORY_HANDLES = []
 
 
-def _windows_nvidia_paths(ort):
-    """Keep vendor DLL search registrations alive for lazy cuDNN loads."""
-    nvidia = Path(ort.__file__).resolve().parent.parent / "nvidia"
-    if nvidia.is_dir():
-        directories = sorted({str(p.parent) for p in nvidia.rglob("*.dll")})
-        if directories:
-            old_path = os.environ.get("PATH", "")
-            existing = set(old_path.split(os.pathsep))
-            new = [d for d in directories if d not in existing]
-            if new:
-                os.environ["PATH"] = os.pathsep.join(new + [old_path])
-            for directory in directories:
-                _DLL_DIRECTORY_HANDLES.append(os.add_dll_directory(directory))
+def _windows_nvidia_paths(ort, include_tensorrt=False):
+    """Keep vendor DLL search registrations alive for lazy cuDNN/TRT loads."""
+    packages = Path(ort.__file__).resolve().parent.parent
+    nvidia = packages / "nvidia"
+    paths = {str(p.parent) for p in nvidia.rglob("*.dll")} if nvidia.is_dir() else set()
+    if include_tensorrt:
+        paths.update(str(p.parent) for p in packages.rglob("nvinfer_10.dll"))
+    directories = sorted(paths)
+    if directories:
+        old_path = os.environ.get("PATH", "")
+        existing = set(old_path.split(os.pathsep))
+        new = [d for d in directories if d not in existing]
+        if new:
+            os.environ["PATH"] = os.pathsep.join(new + [old_path])
+        for directory in directories:
+            _DLL_DIRECTORY_HANDLES.append(os.add_dll_directory(directory))
     if hasattr(ort,"preload_dlls"):
         ort.preload_dlls(directory="" if nvidia.is_dir() else None)
+
+
+def _trt_options(options, input_name, ort):
+    from importlib.metadata import version, PackageNotFoundError
+    from subprocess import check_output
+    shape = f"3x{options.resolution}x{options.resolution}"
+    config = {"trt_fp16_enable": True,
+              "trt_profile_min_shapes": f"{input_name}:1x{shape}",
+              "trt_profile_opt_shapes": f"{input_name}:{options.batch_size}x{shape}",
+              "trt_profile_max_shapes": f"{input_name}:{options.batch_size}x{shape}"}
+    # Reuse serialized engines on the same model, runtime, GPU and batch
+    # only. External TensorRT installations still work without caching.
+    try:
+        runtime=version("tensorrt-cu12-libs")
+        gpu=check_output(["nvidia-smi","--query-gpu=uuid,driver_version",
+                          "--format=csv,noheader"],creationflags=CREATE_FLAGS,timeout=5).decode().strip()
+        if not gpu:
+            return config
+    except (PackageNotFoundError, OSError, subprocess.SubprocessError):
+        return config
+    model=Path(options.model_path).resolve()
+    key=hashlib.sha256(json.dumps([digest_file(model),ort.__version__,runtime,gpu,config],
+                                   sort_keys=True).encode()).hexdigest()[:24]
+    folder=model.parent/".trt-engines"/key
+    folder.mkdir(parents=True,exist_ok=True)
+    config.update(trt_engine_cache_enable=True,trt_engine_cache_path=str(folder))
+    return config
 
 
 def _make_detector(options):
     import inspect
     import onnxruntime as ort
     from nudenet import NudeDetector
-    desired = "CUDAExecutionProvider" if options.device == "cuda" else "CPUExecutionProvider"
-    providers = [desired, "CPUExecutionProvider"] if options.device == "cuda" else [desired]
-    if options.device == "cuda":
+    desired = {"cpu":"CPUExecutionProvider", "cuda":"CUDAExecutionProvider",
+               "tensorrt":"TensorrtExecutionProvider"}[options.device]
+    gpu = options.device != "cpu"
+    providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if gpu else [desired]
+    if gpu:
         if os.name == "nt":
-            _windows_nvidia_paths(ort)
-        if desired not in ort.get_available_providers():
+            _windows_nvidia_paths(ort, include_tensorrt=options.device=="tensorrt")
+        available=ort.get_available_providers()
+        if "CUDAExecutionProvider" not in available:
             raise RuntimeError("CUDA provider unavailable. Install onnxruntime-gpu and CUDA 12/cuDNN 9 runtimes.")
+        if desired not in available:
+            raise RuntimeError("TensorRT provider unavailable in this ONNX Runtime build")
     kwargs = {}
     if options.model_path:
         kwargs.update(model_path=options.model_path,inference_resolution=options.resolution)
@@ -323,20 +360,27 @@ def _make_detector(options):
         kwargs["providers"] = providers
     detector = NudeDetector(**kwargs)
     session = detector.onnx_session
-    if session.get_providers()[0] != desired:
+    if options.batch_size > 1 and isinstance(session.get_inputs()[0].shape[0], int):
+        raise RuntimeError("This ONNX model has a fixed batch dimension; use --batch-size 1")
+    if options.device=="tensorrt":
+        trt_config=_trt_options(options,detector.input_name,ort)
+        session.set_providers([(desired,trt_config),*providers])
+    elif session.get_providers()[0] != desired:
         session.set_providers(providers)
     if session.get_providers()[0] != desired:
         raise RuntimeError(f"Requested {desired}, but active providers are {session.get_providers()}")
     if hasattr(session,"disable_fallback"):
         session.disable_fallback()
-    if options.device == "cuda":
-        # A real inference catches deferred CUDA library/session failures.
+    if gpu:
+        # A real inference catches deferred CUDA/TRT library/session failures.
         import numpy as np
-        detector.detect(np.zeros((options.resolution,options.resolution,3),dtype=np.uint8))
+        blank=np.zeros((options.resolution,options.resolution,3),dtype=np.uint8)
+        if options.device=="tensorrt" and options.batch_size>1:
+            detector.detect_batch([blank]*options.batch_size,batch_size=options.batch_size)
+        else:
+            detector.detect(blank)
         if session.get_providers()[0] != desired:
-            raise RuntimeError("CUDA inference unexpectedly fell back to CPU")
-    if options.batch_size > 1 and isinstance(session.get_inputs()[0].shape[0], int):
-        raise RuntimeError("This ONNX model has a fixed batch dimension; use --batch-size 1")
+            raise RuntimeError(f"{desired} inference unexpectedly fell back")
     if options.fast_postprocess:
         from video_inference import FastDetector
         detector = FastDetector(detector,fast_preprocess=options.fast_preprocess)
@@ -518,7 +562,7 @@ def main():
     parser.add_argument("--tracking", choices=["hold","flow"], default="hold")
     parser.add_argument("--track-frames", type=int, default=18)
     parser.add_argument("--margin", type=float, default=.20)
-    parser.add_argument("--device", choices=["cpu","cuda"], default="cpu")
+    parser.add_argument("--device", choices=["cpu","cuda","tensorrt"], default="cpu")
     parser.add_argument("--encoder", choices=["cpu","nvenc"], default="cpu")
     parser.add_argument("--decoder", choices=["cpu","nvdec"], default="cpu", help="Optional NVIDIA hardware decoding; frames returned to system memory")
     parser.add_argument("--batch-size", type=int, default=1, help="Batch overlapping crops on the model (requires --tiles)")

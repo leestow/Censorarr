@@ -1,13 +1,14 @@
 import sys
 import json
 import unittest
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace, ModuleType
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"app"))
 from video_motion import tiles, detect_tiled, MotionMasks, flow_box
-from video_censor import Options, normalize, obscure, _make_detector
+from video_censor import Options, normalize, obscure, _make_detector, _trt_options
 
 class MotionTests(unittest.TestCase):
     def test_tiles_cover_full_width_and_map_coordinates(self):
@@ -67,6 +68,23 @@ class MotionTests(unittest.TestCase):
         result=obscure(frame.copy(),[(.3,.3,.7,.7)],"soft-blur")
         self.assertTrue(np.array_equal(frame[:10],result[:10]))
         self.assertGreater(float(frame[35:65,35:65].std()),float(result[35:65,35:65].std())*2)
+
+    def test_tensorrt_profiles_and_engine_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model=Path(tmp)/"model.onnx"
+            model.write_bytes(b"test-model")
+            options=Options(device="tensorrt",model_path=str(model),resolution=640,
+                            tiles=True,batch_size=4)
+            with patch("importlib.metadata.version",return_value="10.9.0.34"), patch(
+                    "subprocess.check_output",return_value=b"GPU-123, 580.1"):
+                config=_trt_options(options,"images",SimpleNamespace(__version__="1.23.2"))
+                self.assertTrue(config["trt_fp16_enable"])
+                self.assertEqual(config["trt_profile_min_shapes"],"images:1x3x640x640")
+                self.assertEqual(config["trt_profile_opt_shapes"],"images:4x3x640x640")
+                self.assertTrue(Path(config["trt_engine_cache_path"]).is_dir())
+                model.write_bytes(b"changed-model")
+                changed=_trt_options(options,"images",SimpleNamespace(__version__="1.23.2"))
+                self.assertNotEqual(config["trt_engine_cache_path"],changed["trt_engine_cache_path"])
 
     def test_cuda_unavailable_is_error(self):
         fake_ort=ModuleType("onnxruntime")
