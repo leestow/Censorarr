@@ -54,9 +54,12 @@ class Options:
     detector_backend: str = "nudenet"
 
     def __post_init__(self):
-        if self.detector_backend not in ("nudenet", "nevermore"):
+        if self.detector_backend not in ("nudenet", "nevermore", "felldude"):
             raise ValueError("Unknown detection backend")
-        if self.detector_backend == "nevermore":
+        if self.detector_backend == "felldude":
+            if self.resolution not in (320, 640) or not self.model_path or self.batch_size != 1 or self.device == "tensorrt" or self.fast_preprocess or self.fast_postprocess:
+                raise ValueError("Felldude requires local weights, resolution 320 or 640, batch 1, CPU/CUDA; omit NudeNet fast flags")
+        elif self.detector_backend == "nevermore":
             if self.resolution not in (512,640,1024) or not self.model_path or self.batch_size != 1 or self.device == "tensorrt" or self.fast_preprocess or self.fast_postprocess:
                 raise ValueError("Nevermore requires local 512/640/1024 ONNX weights, batch 1, CPU/CUDA; omit NudeNet fast flags")
         elif self.resolution not in (320, 640) or (self.resolution == 640 and not self.model_path):
@@ -437,6 +440,9 @@ def _trt_options(options, input_name, ort):
 
 
 def _make_detector(options):
+    if options.detector_backend == "felldude":
+        from video_felldude import FelldudeDetector
+        return FelldudeDetector(options.model_path, options.device, options.resolution, options.threshold)
     if options.detector_backend == "nevermore":
         if options.device == "cuda" and os.name == "nt":
             import onnxruntime as ort
@@ -507,7 +513,8 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
     # Include implementation options and model bytes/version in the cache key.
     if detector is None:
         from importlib.metadata import version
-        model_id = ("nevermore-v2-adapter1:" + model_hash if options.detector_backend == "nevermore"
+        model_id = ("felldude-adapter1-ultralytics-" + version("ultralytics") + ":" + model_hash if options.detector_backend == "felldude"
+                    else "nevermore-v2-adapter1:" + model_hash if options.detector_backend == "nevermore"
                     else "nudenet-" + version("nudenet") + ":" + model_hash)
     else:
         # Injected detectors are for development/tests only. Don't reuse their cache.
@@ -678,7 +685,7 @@ def main():
     parser.add_argument("source")
     parser.add_argument("--cache", required=True)
     parser.add_argument("--resolution", type=int, default=320)
-    parser.add_argument("--detector", choices=["nudenet","nevermore"], default="nudenet")
+    parser.add_argument("--detector", choices=["nudenet","nevermore","felldude"], default="nudenet")
     parser.add_argument("--model-path", default="")
     parser.add_argument("--threshold", type=float, default=.30)
     parser.add_argument("--stride", type=int, default=1)

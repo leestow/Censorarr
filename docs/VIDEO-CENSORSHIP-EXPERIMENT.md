@@ -263,3 +263,22 @@ breast censorship category (may overmask male nipples). Covered labels are
 not censored. The models do not have a dedicated anus label; keep the
 NudeNet option available for that category. Neither model guarantees
 complete coverage. The existing preview and manual review remain necessary.
+
+### Felldude YOLO11 Small experiment
+
+The optional Felldude PyTorch backend requires an independently supplied trusted
+local `.pt` checkpoint and an isolated environment with Ultralytics and PyTorch.
+Weights: https://huggingface.co/Felldude/Yolo11_NSFW_Small (AGPL-3.0).
+PyTorch checkpoints are serialized executable objects: use only models from a
+source you trust. Do not change the production worker's Python installation.
+
+    python app/video_censor.py test.mp4 --cache felldude-cache --detector felldude --resolution 640 --model-path yolo_nsfw_s.pt --threshold .15 --device cuda --tracking flow --style soft-blur --render-mode seek
+
+The adapter maps `breast`, `vulva`, `penis`, `butt`, and `anal` to the
+existing censorship categories. The sex-neutral breast label maps to the
+female-breast setting, and may also blur male breasts. The `anal` label may
+describe an activity rather than an anatomical boundary; it can cause broad
+masking. Person and activity labels are ignored. Bounding boxes can include
+covered content and are not segmentation masks. None of the models guarantee
+complete coverage. Review results manually. The manifest reports the actual
+backend as PyTorch:CUDA or PyTorch:CPU rather than ONNX.
