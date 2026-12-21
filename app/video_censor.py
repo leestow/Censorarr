@@ -51,9 +51,15 @@ class Options:
     low_light: bool = False
     rotated_detection: bool = False
     clip_gap_seconds: float = 0.
+    detector_backend: str = "nudenet"
 
     def __post_init__(self):
-        if self.resolution not in (320, 640) or (self.resolution == 640 and not self.model_path):
+        if self.detector_backend not in ("nudenet", "nevermore"):
+            raise ValueError("Unknown detection backend")
+        if self.detector_backend == "nevermore":
+            if self.resolution not in (512,640,1024) or not self.model_path or self.batch_size != 1 or self.device == "tensorrt" or self.fast_preprocess or self.fast_postprocess:
+                raise ValueError("Nevermore requires local 512/640/1024 ONNX weights, batch 1, CPU/CUDA; omit NudeNet fast flags")
+        elif self.resolution not in (320, 640) or (self.resolution == 640 and not self.model_path):
             raise ValueError("640 requires a local 640m ONNX model; use bundled 320 otherwise")
         if not 0 < self.threshold <= 1 or not 1 <= self.stride <= 6:
             raise ValueError("Invalid confidence or sampling stride (1–6)")
@@ -431,6 +437,12 @@ def _trt_options(options, input_name, ort):
 
 
 def _make_detector(options):
+    if options.detector_backend == "nevermore":
+        if options.device == "cuda" and os.name == "nt":
+            import onnxruntime as ort
+            _windows_nvidia_paths(ort)
+        from video_nevermore import NevermoreDetector
+        return NevermoreDetector(options.model_path, options.device, options.resolution, options.threshold)
     import inspect
     import onnxruntime as ort
     from nudenet import NudeDetector
@@ -495,12 +507,15 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
     # Include implementation options and model bytes/version in the cache key.
     if detector is None:
         from importlib.metadata import version
-        model_id = "nudenet-" + version("nudenet") + ":" + model_hash
+        model_id = ("nevermore-v2-adapter1:" + model_hash if options.detector_backend == "nevermore"
+                    else "nudenet-" + version("nudenet") + ":" + model_hash)
     else:
         # Injected detectors are for development/tests only. Don't reuse their cache.
         model_id = "injected:" + os.urandom(16).hex()
     key_options = asdict(options)
     # Keep pre-existing cache keys compatible when using the original path.
+    if options.detector_backend == "nudenet":
+        key_options.pop("detector_backend")
     if options.batch_size == 1:
         key_options.pop("batch_size")
     if not options.fast_postprocess:
@@ -543,7 +558,7 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
     active_providers = session.get_providers() if session is not None else ["injected-test"]
     progress("inference:" + active_providers[0],0,total)
     from video_motion import MotionMasks, detect_frame
-    scan_size = 1920 if options.tiles else 640
+    scan_size = 1920 if options.tiles else max(640,options.resolution)
     scale = min(1.,scan_size/max(info["width"],info["height"]))
     sw = max(2,round(info["width"]*scale))
     sh = max(2,round(info["height"]*scale))
@@ -663,6 +678,7 @@ def main():
     parser.add_argument("source")
     parser.add_argument("--cache", required=True)
     parser.add_argument("--resolution", type=int, default=320)
+    parser.add_argument("--detector", choices=["nudenet","nevermore"], default="nudenet")
     parser.add_argument("--model-path", default="")
     parser.add_argument("--threshold", type=float, default=.30)
     parser.add_argument("--stride", type=int, default=1)
@@ -688,7 +704,8 @@ def main():
                       margin=args.margin, device=args.device, encoder=args.encoder,
                       batch_size=args.batch_size, fast_postprocess=args.fast_postprocess, decoder=args.decoder,
                       fast_preprocess=args.fast_preprocess, render_mode=args.render_mode, low_light=args.low_light,
-                      rotated_detection=args.rotated_detection, clip_gap_seconds=args.clip_gap_seconds)
+                      rotated_detection=args.rotated_detection, clip_gap_seconds=args.clip_gap_seconds,
+                      detector_backend=args.detector)
     started = time.perf_counter()
     manifest = process_video(args.source, args.cache, options,
           progress=lambda phase, done, total: print(phase, done, total, flush=True))

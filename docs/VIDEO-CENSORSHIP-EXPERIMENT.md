@@ -237,3 +237,29 @@ To try it on an already scanned video without rerunning the detector:
 The new manifest retains existing mask coordinates and detection counts;
 its scan profile reports zero new inference calls. Original clips and source
 are untouched. This optimization cannot repair missed detections by itself.
+
+### Optional Nevermore 2.0 benchmark (local ONNX)
+
+Nevermore is an alternative detector by Kinky Raven:
+https://huggingface.co/kinkyrvn/nevermore (AGPL-3.0 weights, not bundled).
+Review applicable licensing obligations before redistribution or network use.
+
+Download the Small or Big FP32 ONNX weight from the model repository and use
+`--detector nevermore` with `--resolution 512` (Small) or `640` (Big).
+Both square and corresponding rectangular exports are accepted if the fixed
+input shape matches the selected resolution. Tiny is not supported because
+its class taxonomy combines male and female anatomical labels.
+Example, using a local weight provided by the operator:
+
+    python app/video_censor.py test.mp4 --cache nevermore-small-cache --detector nevermore --resolution 512 --model-path det_v2_small_512.onnx --threshold 0.20 --device cuda --tracking flow --style soft-blur --render-mode seek --clip-gap-seconds 1
+
+The adapter uses RGB centered gray letterboxing, model metadata class labels,
+class-aware NMS, and inverse coordinate mapping; no Ultralytics package or
+remote Python is required. Use FP32 first on older GPUs. This path uses the
+existing NumPy, OpenCV, and ONNX Runtime dependencies; batch 1 and CPU/CUDA
+only. Omit the NudeNet-specific fast-preprocess and fast-postprocess flags.
+The Big model's nipple-only label is conservatively mapped to the female
+breast censorship category (may overmask male nipples). Covered labels are
+not censored. The models do not have a dedicated anus label; keep the
+NudeNet option available for that category. Neither model guarantees
+complete coverage. The existing preview and manual review remain necessary.
