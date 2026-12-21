@@ -174,3 +174,15 @@ minutes building the engine; when the installed runtime and GPU identity can
 be determined, the engine is cached below the model directory. Delete only
 the applicable engine cache if it becomes stale; use a separate video cache
 for warm-run benchmarking. Validate frame masks against the FP32 baseline.
+
+### Sparse timestamp-verified rendering
+
+Use `--render-mode seek` to avoid a second full-movie decode. Nearby detected
+ranges are grouped into decode windows, but replacement clips still contain
+only masked frames. FFmpeg seeks before each window, trims to the target
+timestamp and logs the original decoded PTS for exact frame alignment checks.
+Any failed timestamp or count check aborts publication. Re-run with
+`--render-mode sequential` if a source's seek behavior is unsupported.
+New manifests report `render_decoded_frames` (emitted window frames; actual
+decoder pre-roll is additional). Seeking may be slower on short inputs or
+widely scattered tiny windows; benchmark on representative movies.

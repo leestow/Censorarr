@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -46,6 +47,7 @@ class Options:
     fast_postprocess: bool = False
     decoder: str = "cpu"
     fast_preprocess: bool = False
+    render_mode: str = "sequential"
 
     def __post_init__(self):
         if self.resolution not in (320, 640) or (self.resolution == 640 and not self.model_path):
@@ -64,6 +66,8 @@ class Options:
             raise ValueError("TensorRT requires an explicit ONNX model path")
         if self.fast_preprocess and not self.fast_postprocess:
             raise ValueError("Fast preprocessing requires --fast-postprocess")
+        if self.render_mode not in ("sequential", "seek"):
+            raise ValueError("Invalid render mode")
         if self.decoder not in ("cpu", "nvdec"):
             raise ValueError("Invalid video decoder")
         if not 1 <= self.batch_size <= 8 or (self.batch_size > 1 and not self.tiles):
@@ -166,6 +170,90 @@ def decoded(source, width, height, ffmpeg="ffmpeg", decoder="cpu"):
         finally:
             _stop(proc)
             proc.stdout.close()
+
+
+def render_windows(ranges, max_gap):
+    """Coalesce nearby clip ranges for decoding, not for censorship."""
+    result=[]
+    for start,end in ranges:
+        if result and start-result[-1][1]<=max_gap:
+            result[-1]=(result[-1][0],end)
+        else:
+            result.append((start,end))
+    return result
+
+
+@contextmanager
+def decoded_window(source, info, pts, start, end, ffmpeg="ffmpeg", decoder="cpu"):
+    """Seek close to a window and verify every emitted frame's original PTS."""
+    import numpy as np
+    tb=Fraction(info["time_base"])
+    period=1/Fraction(info["fps"])
+    # Trim halfway between frames, preventing rounding at an exact PTS
+    # from shifting the mask by one frame. Decode enough seek pre-roll.
+    first=pts[start]*tb
+    trim=(pts[start-1]*tb+first)/2 if start else first-period/2
+    seek=first-1
+    seek_args=["-seek_timestamp","1","-ss",f"{float(seek):.9f}"] if seek>0 and start else []
+    decode_args=["-hwaccel","cuda"] if decoder=="nvdec" else []
+    width,height=info["width"],info["height"]
+    command=[ffmpeg,"-nostdin","-hide_banner","-nostats","-v","info","-copyts","-noautorotate",
+             *decode_args,*seek_args,"-i",str(source),"-map","0:v:0","-an","-sn","-dn",
+             "-vf",f"trim=start={float(trim):.9f},showinfo=checksum=0,scale={width}:{height}",
+             "-frames:v",str(end-start),"-fps_mode","passthrough","-pix_fmt","bgr24","-f","rawvideo","-"]
+    with tempfile.TemporaryFile() as errors:
+        proc=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=errors,creationflags=CREATE_FLAGS)
+        def read():
+            length=width*height*3
+            count=0
+            while True:
+                buf=proc.stdout.read(length)
+                if not buf:
+                    break
+                if len(buf)!=length:
+                    raise RuntimeError("Incomplete seek-decoded frame")
+                if count>=end-start:
+                    raise RuntimeError("Seek decoded too many frames")
+                yield np.frombuffer(buf,dtype=np.uint8).reshape(height,width,3).copy()
+                count+=1
+            code=proc.wait()
+            errors.seek(0)
+            log=errors.read().decode(errors="replace")
+            if code:
+                raise RuntimeError(log[-2000:])
+            times=re.findall(r"showinfo[^\n]*?config in time_base:\s*(\d+/\d+)",log)
+            stamps=[int(p) for p in re.findall(r"showinfo[^\n]*?\bn:\s*\d+\s+pts:\s*(-?\d+)",log)]
+            if count!=end-start or len(stamps)!=count or len(set(times))!=1:
+                raise RuntimeError(f"Seek timestamp verification failed: window {start}:{end}, frames={count}, timestamps={len(stamps)}")
+            actual_tb=Fraction(times[0])
+            tolerance=min(period/4,max(tb,actual_tb))
+            if any(abs(a*actual_tb-b*tb)>tolerance for a,b in zip(stamps,pts[start:end])):
+                raise RuntimeError(f"Seek timestamp mismatch: window {start}:{end}")
+        try:
+            yield read()
+        finally:
+            _stop(proc)
+            proc.stdout.close()
+
+
+@contextmanager
+def render_frames(source, info, pts, ranges, ffmpeg, options):
+    """Yield frame indices and images, with complete seek windows verified."""
+    if options.render_mode=="sequential":
+        with decoded(source,info["width"],info["height"],ffmpeg,options.decoder) as frames:
+            yield enumerate(frames)
+    else:
+        windows=render_windows(ranges,round(2*float(Fraction(info["fps"]))))
+        def read():
+            for start,end in windows:
+                with decoded_window(source,info,pts,start,end,ffmpeg,options.decoder) as frames:
+                    for i,frame in enumerate(frames,start):
+                        yield i,frame
+        frames=read()
+        try:
+            yield frames
+        finally:
+            frames.close()
 
 
 def normalize(detections, width, height, options):
@@ -416,6 +504,8 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
         key_options.pop("decoder")
     if not options.fast_preprocess:
         key_options.pop("fast_preprocess")
+    if options.render_mode=="sequential":
+        key_options.pop("render_mode")
     key = hashlib.sha256(json.dumps([SCHEMA, source_hash, key_options, model_id], sort_keys=True).encode()).hexdigest()
     dest = cache / key
     manifest = dest / "manifest.json"
@@ -433,7 +523,9 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
     total = info["frame_count"]
     if _stat(source) != initial:
         raise RuntimeError("Source changed during analysis")
-    detector = detector if detector is not None else _make_detector(options)
+    if detector is None:
+        progress("initializing:"+options.device,0,total)
+        detector = _make_detector(options)
     session = getattr(detector,"onnx_session",None)
     active_providers = session.get_providers() if session is not None else ["injected-test"]
     progress("inference:" + active_providers[0],0,total)
@@ -491,8 +583,8 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
             current = next(ranges_iter, None)
             count = 0
             next_frame_started = time.perf_counter()
-            with decoded(source, info["width"], info["height"], ffmpeg, options.decoder) as frames, ExitStack() as clip_stack:
-                for i, frame in enumerate(frames):
+            with render_frames(source,info,pts,ranges,ffmpeg,options) as frames, ExitStack() as clip_stack:
+                for i, frame in frames:
                     render_decode_wait += time.perf_counter()-next_frame_started
                     _check(cancelled)
                     count += 1
@@ -515,9 +607,11 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
                                 "duration_seconds": float(Fraction(end-start, 1)/fps)})
                             current = next(ranges_iter, None)
                     if i % 30 == 0:
-                        progress("rendering", count, total)
+                        progress("rendering", i+1, total)
                     next_frame_started = time.perf_counter()
-            if count != total or current is not None:
+            expected_count=(total if options.render_mode=="sequential" else
+                            sum(b-a for a,b in render_windows(ranges,round(2*float(fps)))))
+            if count != expected_count or current is not None:
                 raise RuntimeError("Incomplete replacement render")
         _check(cancelled)
         if _stat(source) != initial or digest_file(source, cancelled) != source_hash:
@@ -528,7 +622,8 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
                   "model": model_id, "options": asdict(options), "video": info,
                   "detected_frames": len(hits), "masked_frames": len(masks), "masks": masks, "clips": clips,
                   "execution_providers": active_providers, "replacement_encoder": options.encoder,
-                  "video_decoder": options.decoder,
+                  "video_decoder": options.decoder, "render_mode": options.render_mode,
+                  "render_decoded_frames": count if ranges else 0,
                   "scan_profile": {"decode_wait_seconds": round(scan_decode_wait,3),
                                    "detect_pipeline_seconds": round(scan_detect,3),
                                    "tracking_seconds": round(scan_tracking,3),
@@ -564,6 +659,7 @@ def main():
     parser.add_argument("--margin", type=float, default=.20)
     parser.add_argument("--device", choices=["cpu","cuda","tensorrt"], default="cpu")
     parser.add_argument("--encoder", choices=["cpu","nvenc"], default="cpu")
+    parser.add_argument("--render-mode", choices=["sequential","seek"], default="sequential", help="Seek only to flagged windows with source timestamp verification")
     parser.add_argument("--decoder", choices=["cpu","nvdec"], default="cpu", help="Optional NVIDIA hardware decoding; frames returned to system memory")
     parser.add_argument("--batch-size", type=int, default=1, help="Batch overlapping crops on the model (requires --tiles)")
     parser.add_argument("--fast-preprocess", action="store_true", help="Accelerated BGR preprocessing (requires --fast-postprocess)")
@@ -574,7 +670,7 @@ def main():
                       tiles=args.tiles, tracking=args.tracking, track_frames=args.track_frames,
                       margin=args.margin, device=args.device, encoder=args.encoder,
                       batch_size=args.batch_size, fast_postprocess=args.fast_postprocess, decoder=args.decoder,
-                      fast_preprocess=args.fast_preprocess)
+                      fast_preprocess=args.fast_preprocess, render_mode=args.render_mode)
     started = time.perf_counter()
     manifest = process_video(args.source, args.cache, options,
           progress=lambda phase, done, total: print(phase, done, total, flush=True))

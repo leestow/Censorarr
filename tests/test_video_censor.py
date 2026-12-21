@@ -8,7 +8,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
-from video_censor import Options, build_masks, spans, process_video, probe, obscure
+from video_censor import Options, build_masks, spans, process_video, probe, obscure, decoded, decoded_window, render_windows
 
 class FakeDetector:
     def __init__(self):
@@ -63,6 +63,49 @@ class VideoTests(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 process_video(source, tmp/"cancelled", detector=FakeDetector(), cancelled=lambda: True)
             self.assertFalse(list((tmp/"cancelled").glob("*/manifest.json")))
+
+    def test_render_windows_preserve_gaps(self):
+        self.assertEqual(render_windows([(1,4),(9,12),(50,52)],5),[(1,12),(50,52)])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg required")
+    def test_seek_outputs_exact_source_frames(self):
+        import numpy as np
+        with tempfile.TemporaryDirectory() as tmp:
+            for ext in ("mp4","mkv"):
+                source=Path(tmp)/("source."+ext)
+                subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i",
+                    "testsrc2=size=96x64:rate=24000/1001:duration=6","-c:v","libx264",
+                    "-g","24","-pix_fmt","yuv420p",str(source)],check=True)
+                info,pts=probe(source)
+                with decoded(source,96,64) as frames:
+                    original=list(frames)
+                for start,end in ((0,3),(21,28),(80,93),(140,len(pts))):
+                    with decoded_window(source,info,pts,start,end) as frames:
+                        actual=list(frames)
+                    self.assertEqual(len(actual),end-start)
+                    for a,b in zip(actual,original[start:end]):
+                        self.assertTrue(np.array_equal(a,b))
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg required")
+    def test_seek_render_matches_sequential(self):
+        import numpy as np
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp=Path(tmp)
+            source=tmp/"source.mp4"
+            subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i",
+                "testsrc2=size=96x64:rate=10:duration=5","-c:v","libx264",
+                "-g","10","-pix_fmt","yuv420p",str(source)],check=True)
+            saved=[]
+            for mode in ("sequential","seek"):
+                manifest=process_video(source,tmp/"cache",Options(hold_frames=1,
+                            style="black",render_mode=mode),detector=FakeDetector())
+                data=json.loads(manifest.read_text())
+                clip=data["clips"][0]
+                with decoded(manifest.parent/clip["file"],96,64) as frames:
+                    saved.append(list(frames))
+                self.assertEqual(data["render_decoded_frames"],50 if mode=="sequential" else 7)
+            self.assertEqual(len(saved[0]),len(saved[1]))
+            self.assertTrue(all(np.array_equal(a,b) for a,b in zip(*saved)))
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg required")
     def test_clean_no_clip(self):
