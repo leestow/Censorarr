@@ -42,6 +42,8 @@ class Options:
     track_frames: int = 18
     device: str = "cpu"
     encoder: str = "cpu"
+    batch_size: int = 1
+    fast_postprocess: bool = False
 
     def __post_init__(self):
         if self.resolution not in (320, 640) or (self.resolution == 640 and not self.model_path):
@@ -56,6 +58,8 @@ class Options:
             raise ValueError("Invalid tracking mode or maximum tracking frames")
         if self.device not in ("cpu", "cuda") or self.encoder not in ("cpu", "nvenc"):
             raise ValueError("Invalid inference device or encoder")
+        if not 1 <= self.batch_size <= 8 or (self.batch_size > 1 and not self.tiles):
+            raise ValueError("Batch size must be 1–8; batching requires tiled detection")
 
 
 def _run(cmd):
@@ -324,6 +328,11 @@ def _make_detector(options):
         detector.detect(np.zeros((options.resolution,options.resolution,3),dtype=np.uint8))
         if session.get_providers()[0] != desired:
             raise RuntimeError("CUDA inference unexpectedly fell back to CPU")
+    if options.batch_size > 1 and isinstance(session.get_inputs()[0].shape[0], int):
+        raise RuntimeError("This ONNX model has a fixed batch dimension; use --batch-size 1")
+    if options.fast_postprocess:
+        from video_inference import FastDetector
+        detector = FastDetector(detector)
     return detector
 
 
@@ -346,7 +355,13 @@ def process_video(source, cache, options=Options(), *, detector=None, ffmpeg="ff
     else:
         # Injected detectors are for development/tests only. Don't reuse their cache.
         model_id = "injected:" + os.urandom(16).hex()
-    key = hashlib.sha256(json.dumps([SCHEMA, source_hash, asdict(options), model_id], sort_keys=True).encode()).hexdigest()
+    key_options = asdict(options)
+    # Keep pre-existing cache keys compatible when using the original path.
+    if options.batch_size == 1:
+        key_options.pop("batch_size")
+    if not options.fast_postprocess:
+        key_options.pop("fast_postprocess")
+    key = hashlib.sha256(json.dumps([SCHEMA, source_hash, key_options, model_id], sort_keys=True).encode()).hexdigest()
     dest = cache / key
     manifest = dest / "manifest.json"
     if manifest.is_file():
@@ -473,11 +488,14 @@ def main():
     parser.add_argument("--margin", type=float, default=.20)
     parser.add_argument("--device", choices=["cpu","cuda"], default="cpu")
     parser.add_argument("--encoder", choices=["cpu","nvenc"], default="cpu")
+    parser.add_argument("--batch-size", type=int, default=1, help="Batch overlapping crops on the model (requires --tiles)")
+    parser.add_argument("--fast-postprocess", action="store_true", help="Vectorize candidate filtering while preserving NudeNet NMS")
     args = parser.parse_args()
     options = Options(resolution=args.resolution, model_path=args.model_path,
                       threshold=args.threshold, stride=args.stride, style=args.style,
                       tiles=args.tiles, tracking=args.tracking, track_frames=args.track_frames,
-                      margin=args.margin, device=args.device, encoder=args.encoder)
+                      margin=args.margin, device=args.device, encoder=args.encoder,
+                      batch_size=args.batch_size, fast_postprocess=args.fast_postprocess)
     started = time.perf_counter()
     manifest = process_video(args.source, args.cache, options,
           progress=lambda phase, done, total: print(phase, done, total, flush=True))

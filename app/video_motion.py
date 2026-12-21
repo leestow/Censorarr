@@ -51,14 +51,22 @@ def tiles(width, height, overlap=.25):
 def detect_tiled(detector, frame, options, normalize, cancelled=lambda:False):
     h,w=frame.shape[:2]
     output=[]
-    for x,y,r,b in tiles(w,h):
+    regions=tiles(w,h)
+    size=options.batch_size
+    for i in range(0,len(regions),size):
         if cancelled():
             raise InterruptedError("Video processing cancelled")
-        crop=frame[y:b,x:r].copy()
-        for label, box in normalize(detector.detect(crop),r-x,b-y,options):
-            x1,y1,x2,y2=box
-            output.append((label,((x+x1*(r-x))/w,(y+y1*(b-y))/h,
-                                  (x+x2*(r-x))/w,(y+y2*(b-y))/h)))
+        group=regions[i:i+size]
+        crops=[frame[y:b,x:r].copy() for x,y,r,b in group]
+        detections=(detector.detect_batch(crops,batch_size=size) if size>1
+                    else [detector.detect(crops[0])])
+        if len(detections)!=len(group):
+            raise RuntimeError("Model returned the wrong number of batch detections")
+        for (x,y,r,b),detected in zip(group,detections):
+            for label, box in normalize(detected,r-x,b-y,options):
+                x1,y1,x2,y2=box
+                output.append((label,((x+x1*(r-x))/w,(y+y1*(b-y))/h,
+                                      (x+x2*(r-x))/w,(y+y2*(b-y))/h)))
     return merge_regions(output)
 
 

@@ -1,0 +1,51 @@
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"app"))
+import numpy as np
+from video_inference import filter_predictions, FastDetector
+from video_motion import detect_tiled
+from video_censor import Options, normalize
+
+
+class InferenceTests(unittest.TestCase):
+    def test_filter_keeps_exact_upstream_nms_results(self):
+        from nudenet.nudenet import _postprocess
+        rng=np.random.default_rng(81)
+        base=rng.uniform(0,.19,(1,22,8400)).astype(np.float32)
+        base[:,:4,:]*=640
+        for n in (0,1,10,200):
+            values=base.copy()
+            values[0,4,:n]=rng.uniform(.2,1,n)
+            args=(0,0,1,1,640,640,640,640)
+            self.assertEqual(_postprocess([values],*args),
+                             _postprocess([filter_predictions(values)],*args))
+
+    def test_batch_maps_same_tiles_as_sequential(self):
+        class Fake:
+            def __init__(self): self.calls=[]
+            def detect(self,frame):
+                return [{"class":"FEMALE_BREAST_EXPOSED","score":.9,"box":[100,100,50,50]}]
+            def detect_batch(self,frames,batch_size):
+                self.calls.append(len(frames))
+                return [self.detect(frame) for frame in frames]
+        fake=Fake()
+        frame=np.zeros((802,1920,3),np.uint8)
+        single=detect_tiled(fake,frame,Options(tiles=True),normalize)
+        batch=detect_tiled(fake,frame,Options(tiles=True,batch_size=4),normalize)
+        self.assertEqual(single,batch)
+        self.assertEqual(fake.calls,[4])
+
+    def test_real_model_batch_and_fast_filter(self):
+        from nudenet import NudeDetector
+        native=NudeDetector()
+        native.onnx_session.set_providers(["CPUExecutionProvider"])
+        fast=FastDetector(native)
+        frames=[np.zeros((80,120,3),np.uint8),np.full((120,80,3),127,np.uint8)]
+        expected=[native.detect(frame) for frame in frames]
+        self.assertEqual(fast.detect_batch(frames,batch_size=2),expected)
+
+if __name__=="__main__":
+    unittest.main()

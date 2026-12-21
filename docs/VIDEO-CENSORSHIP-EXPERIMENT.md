@@ -121,3 +121,17 @@ validated on a compatible actual GPU.
 Run all tests:
 
     python -m unittest discover -s tests -p "test_video_*.py" -v
+
+### Experimental inference acceleration
+
+Use `--tiles --batch-size 4 --fast-postprocess --stride 1` with the same
+model, confidence and device settings to benchmark without skipping frames.
+Batching groups the existing overlapping crops from one frame into a single
+inference call (a dynamic batch dimension is required). Fast postprocessing
+uses the pinned NudeNet 3.4.2 preprocessing and NMS, but vectorizes its
+initial confidence filtering. Both options are off by default. If the model
+does not support batching or GPU memory is insufficient, retry with
+`--batch-size 1 --fast-postprocess`. Compare the resulting masks and clips
+with the original every-frame baseline; numerical differences between batched
+and unbatched GPU inference may still change detections. The implementation
+does not convert weights to FP16 or change detection thresholds.
