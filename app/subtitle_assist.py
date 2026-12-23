@@ -235,9 +235,20 @@ def parse_srt(path: Path) -> list[dict]:
     return cues
 
 
+# ASS vector drawings (\p1 events: "m 58 27 b 58 28 ...") reach SRT as thousands of coordinates, never speech.
+# Matching each one against the dictionary takes seconds per cue, so they are blanked before tokenizing.
+_NUM = r"-?\d+(?:\.\d+)?(?!\S)"
+_DRAWING_RE = re.compile(rf"(?<!\S)m\s+{_NUM}\s+{_NUM}\s+[blcmnps]\s+{_NUM}(?:\s+(?:{_NUM}|[blcmnps](?!\S)))*")
+
+
+def _blank_drawings(text: str) -> str:
+    """Replace drawing commands with spaces of equal length, keeping any words around them."""
+    return _DRAWING_RE.sub(lambda m: " " * len(m.group(0)), text)
+
+
 def cue_tokens(text: str) -> list[str]:
     # Keep apostrophes and contractions together. The profanity matcher performs its own normalization afterward.
-    return re.findall(r"[A-Za-z0-9]+(?:['’][A-Za-z0-9]+)?", clean_text(text))
+    return re.findall(r"[A-Za-z0-9]+(?:['’][A-Za-z0-9]+)?", _blank_drawings(clean_text(text)))
 
 
 def _alignment_maps(sub_tokens: list[str], transcript_words: list[dict]) -> tuple[dict[int, list[int]], float, list[str]]:
@@ -441,7 +452,7 @@ def _visible_tokens(text: str) -> list[tuple[int, int, str]]:
     Markup is blanked to spaces of equal length first, so spans index the raw text
     directly and tags still separate words exactly as ``clean_text`` does.
     """
-    visible = _SRT_MARKUP_RE.sub(lambda m: " " * len(m.group(0)), text)
+    visible = _blank_drawings(_SRT_MARKUP_RE.sub(lambda m: " " * len(m.group(0)), text))
     return [(m.start(), m.end(), m.group(0)) for m in _TOKEN_RE.finditer(visible)]
 
 
@@ -569,8 +580,11 @@ def mask_cues(cues: list[dict], matcher: Any, clean_cfg: dict) -> tuple[list[dic
     """
     out_cues: list[dict] = []
     masks: list[dict] = []
+    cache: dict[str, tuple[str, list[dict]]] = {}  # ASS typesetting repeats identical cue text per frame
     for ci, cue in enumerate(cues):
-        text, cue_masks = mask_cue_text(cue["text"], matcher, clean_cfg)
+        if cue["text"] not in cache:
+            cache[cue["text"]] = mask_cue_text(cue["text"], matcher, clean_cfg)
+        text, cue_masks = cache[cue["text"]]
         if text.strip():  # the remove style can empty a cue entirely; drop it
             out_cues.append({**cue, "text": text})
         for m in cue_masks:

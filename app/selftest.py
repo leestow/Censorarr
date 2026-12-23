@@ -128,6 +128,16 @@ def clean_subtitle_mask_tests(matcher):
     plain = '7\n00:01:00,000 --> 00:01:02,000\n<b>Hello</b> there.\n\n'
     assert sa.mask_srt(plain, matcher, clean_cfg) == (plain, [])
 
+    # ASS vector drawings that ffmpeg turns into SRT text are not matched (was ~10 s per large cue),
+    # but words sharing the cue still are.
+    drawing = '<font face="Lato">{\\an5}m 58 27 b 58 28 58 28 58 29 ' + '58 30 ' * 3000 + '</font>'
+    assert sa.cue_tokens(drawing) == [] and sa.mask_cue_text(drawing, matcher, clean_cfg) == (drawing, [])
+    shape = 'm 0 0 l 100 0 100.5 -50 c'
+    for before, after in ((f'{shape} what the fuck', f'{shape} what the ****'), (f'What the fuck\n{shape}', f'What the ****\n{shape}')):
+        assert sa.mask_cue_text(before, matcher, clean_cfg)[0] == after
+    assert sa.cue_tokens(f'{shape} what the fuck') == ['what', 'the', 'fuck']
+    assert sa.cue_tokens("I'm 5 m 10 away") == ["I'm", '5', 'm', '10', 'away']
+
     # User exceptions stay unmasked in subtitles too.
     saved = matcher.user_exceptions
     matcher.user_exceptions = {'phrases': {pc.canonicalize_pattern('bull shit'), pc.canonicalize_pattern('shit')}, 'ids': {'fuck'}}
@@ -292,7 +302,9 @@ def clean_subtitles_job_tests(matcher):
         cs = report['clean_subtitle']
         assert cs['subtitles_only'] is True and cs['mask_count'] == 5, cs
         assert cs['source']['title'] == 'English', cs
-        assert (cs['masks'][0]['cue_start'], cs['masks'][0]['original'], cs['masks'][0]['masked']) == (1.0, 'fucking', '*******'), cs
+        # AAC encoder delay gives the synthetic file a small negative start time on some FFmpeg builds (5.1: 0.021 s).
+        assert (cs['masks'][0]['original'], cs['masks'][0]['masked']) == ('fucking', '*******'), cs
+        assert abs(cs['masks'][0]['cue_start'] - 1.0) < 0.05, cs
         assert 'fucking' in Path(result['report']).read_text(encoding='utf-8')
 
         # Second run: replaces the clean subtitle and never reads it as the source.
@@ -478,7 +490,8 @@ def pipeline_clean_subtitle_tests(matcher):
         assert dry.read_bytes() == before
         cs = _report(result)['clean_subtitle']
         assert cs['subtitles_only'] is True and cs['mask_count'] == 5, cs
-        assert [(m['cue_start'], m['original'], m['masked']) for m in cs['masks']][:1] == [(1.0, 'fucking', '*******')], cs
+        assert [(m['original'], m['masked']) for m in cs['masks']][:1] == [('fucking', '*******')], cs
+        assert abs(cs['masks'][0]['cue_start'] - 1.0) < 0.05, cs
         assert "'fucking' -> '*******'" in Path(result['report']).read_text(encoding='utf-8')
 
         # Feature off: CLEAN audio only, exactly as before; subtitle-only matches leave the file alone.
