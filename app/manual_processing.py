@@ -29,8 +29,8 @@ def install(pc) -> None:
     original_remove = pc.remove_manual_job
     original_rating_decision = pc.rating_decision
 
-    def pop_manual_job_with_context():
-        job = original_pop()
+    def pop_manual_job_with_context(*args, **kwargs):
+        job = original_pop(*args, **kwargs)
         active = False
         if isinstance(job, dict):
             mode = str(job.get("mode", "process") or "process").strip().lower()

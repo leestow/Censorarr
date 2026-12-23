@@ -21,6 +21,14 @@ from types import SimpleNamespace
 SOURCE = Path(__file__).resolve().parents[1] / "app" / "webapp_core.py"
 
 
+# Status/mode constants webapp_core reads from censorarr (pc).
+PC_CONSTANTS = {
+    "CLEAN_SUBTITLES_MODE": "clean-subtitles",
+    "CLEAN_SUBTITLES_APPLIED_STATUS": "clean-subtitles-applied",
+    "NO_PROFANITY_STATUSES": frozenset({"no-detections", "subtitle-only-clean"}),
+}
+
+
 def extract(*names, variables=None):
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     selected = [
@@ -70,6 +78,7 @@ class StopCurrentTests(unittest.TestCase):
                 "read_json": read_json,
                 "write_json": write_json,
                 "pc": SimpleNamespace(
+                    **PC_CONSTANTS,
                     load_config=lambda _: {}, fingerprint=lambda _: "fingerprint"
                 ),
                 "remote_asr": SimpleNamespace(enabled=lambda _: False),

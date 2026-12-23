@@ -71,11 +71,12 @@ Open a movie for a detailed view of its file, metadata, CLEAN conversion status,
    - [Bazarr & Subtitle Assist](Bazarr-and-Subtitles.md)
 7. [Profanity & Detection](Profanity-and-Detection.md)
 8. [CLEAN Audio, Review & Safety](Clean-Audio-Review-and-Safety.md)
-9. [Scheduling & Notifications](Scheduling-and-Notifications.md)
-10. [Updating](Updating.md)
-11. [Troubleshooting](Troubleshooting.md)
-12. [Configuration Reference](Configuration-Reference.md)
-13. [Security & Secrets](Security-and-Secrets.md)
+9. [CLEAN Subtitles](Clean-Subtitles.md) (optional)
+10. [Scheduling & Notifications](Scheduling-and-Notifications.md)
+11. [Updating](Updating.md)
+12. [Troubleshooting](Troubleshooting.md)
+13. [Configuration Reference](Configuration-Reference.md)
+14. [Security & Secrets](Security-and-Secrets.md)
 
 ## Strong recommendation for a new install
 

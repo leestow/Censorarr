@@ -233,15 +233,20 @@ class WorkerSupervisor:
         # Remove its active entry *before* stopping the worker, otherwise the
         # replacement worker immediately selects it again (and clears cancellation).
         queue = read_json(QUEUE, [])
+        stopped_mode = None
         if isinstance(queue, list):
             for i, item in enumerate(queue):
                 if isinstance(item, dict) and str(item.get("path") or "") == str(current):
+                    stopped_mode = item.get("mode")
                     del queue[i]
                     write_json(QUEUE, queue)
                     break
+        # A stopped subtitles-only job must not mark the title cancelled for automatic
+        # scanning or overwrite its CLEAN audio result; only its subtitle record changes.
+        subtitles_only = stopped_mode == pc.CLEAN_SUBTITLES_MODE
 
         p = Path(current)
-        if p.exists():
+        if p.exists() and not subtitles_only:
             try:
                 cancelled = read_json(CANCELLED, {})
                 cancelled[str(p)] = {"fingerprint": pc.fingerprint(p), "cancelled_at": time.time()}
@@ -264,7 +269,11 @@ class WorkerSupervisor:
         except OSError:
             pass
         state = read_json(STATE, {"files": {}})
-        state.setdefault("files", {}).setdefault(str(p), {}).update({"status": "cancelled", "time": time.time()})
+        entry = state.setdefault("files", {}).setdefault(str(p), {})
+        if subtitles_only:
+            entry["clean_subtitle"] = {"status": "cancelled", "time": time.time()}
+        else:
+            entry.update({"status": "cancelled", "time": time.time()})
         write_json(STATE, state)
         write_json(HEARTBEAT, {"timestamp": time.time(), "status": "idle", "current": None, "version": VERSION})
         self.start()
@@ -330,13 +339,13 @@ def status(_: bool = Depends(auth)):
             media_kind = "movie"
         bucket = counts_by_type.setdefault(media_kind, {})
         bucket[st] = bucket.get(st, 0) + 1
-        if st in {"applied", "no-detections"} and rec.get("processing_seconds"):
+        if (st == "applied" or st in pc.NO_PROFANITY_STATUSES) and rec.get("processing_seconds"):
             durations.append(float(rec["processing_seconds"]))
     avg = sum(durations[-20:]) / len(durations[-20:]) if durations else None
     library_total = int(inv.get("total", 0) or 0)
     # Approximate the whole-library backlog, not just the explicit manual queue. State has one row per movie
     # once Censorarr has touched it; anything not terminal is still work/attention outstanding.
-    terminal_statuses = {"applied", "no-detections", "clean-exists", "skipped-rating", "review-skipped"}
+    terminal_statuses = {"applied", "clean-exists", "skipped-rating", "review-skipped", *pc.NO_PROFANITY_STATUSES}
     terminal_count = sum(1 for rec in current_files.values() if _normalize_media_status(rec.get("status")) in terminal_statuses)
     unfinished_library = max(0, library_total - terminal_count) if library_total else 0
     explicit_backlog = (len(q) if isinstance(q, list) else 0) + len(waits if isinstance(waits, dict) else {}) + counts.get("waiting-rating", 0)
@@ -476,11 +485,24 @@ def queue(_: bool = Depends(auth)):
     return {"items": (q if isinstance(q, list) else []) + waiting_items}
 
 
+def queue_media_job(p: Path, mode: str | None) -> dict:
+    """Queue a per-file job: ``process`` (default) or the subtitles-only ``clean-subtitles``."""
+    mode = str(mode or "process")
+    if mode == pc.CLEAN_SUBTITLES_MODE:
+        reason = (pc.clean_subtitle_unavailable_reason(pc.load_config(CONFIG))
+                  or pc.clean_subtitles_decline_reason(state_row_for(p)))
+        if reason:
+            raise HTTPException(409, reason)
+    elif mode != "process":
+        raise HTTPException(400, f"Unknown processing mode: {mode}")
+    return queue_process(p, mode=mode)
+
+
 @app.post("/api/process")
 async def process_movie(request: Request, _: bool = Depends(auth)):
     body = await request.json(); p = safe_media_path(str(body.get("path", "")))
     if not p.is_file() or p.suffix.lower() not in {".mkv", ".mp4", ".m4v"}: raise HTTPException(400, "Choose an MKV, MP4, or M4V media file")
-    job = queue_process(p); return {"ok": True, "path": str(p), "job": job}
+    job = queue_media_job(p, body.get("mode")); return {"ok": True, "path": str(p), "job": job}
 
 
 @app.delete("/api/queue/{job_id}")
@@ -513,16 +535,91 @@ async def reset_movie(request: Request, _: bool = Depends(auth)):
     body = await request.json(); p = safe_media_path(str(body.get("path", ""))); reset_one(p); return {"ok": True}
 
 
-@app.post("/api/bulk")
-async def bulk(request: Request, _: bool = Depends(auth)):
-    body = await request.json(); action = str(body.get("action", "")); raw_paths = body.get("paths") or []
-    paths = [safe_media_path(str(x)) for x in raw_paths]
+def queue_clean_subtitles(paths: list[Path]) -> dict:
+    """Queue one subtitles-only ``clean-subtitles`` job per path; refuse all (409) when unavailable.
+
+    Titles the job would decline (awaiting review) are skipped: ``{"count", "skipped": [{path, reason}]}``.
+    """
+    reason = pc.clean_subtitle_unavailable_reason(pc.load_config(CONFIG))
+    if reason:
+        raise HTTPException(409, reason)
+    count, skipped = 0, []
+    for p in paths:
+        declined = pc.clean_subtitles_decline_reason(state_row_for(p))
+        if declined:
+            skipped.append({"path": str(p), "reason": declined})
+            continue
+        queue_process(p, mode=pc.CLEAN_SUBTITLES_MODE)
+        count += 1
+    return {"count": count, "skipped": skipped}
+
+
+def run_bulk_action(action: str, paths: list[Path]) -> dict:
     if action in {"reprocess", "retry"}:
         for p in paths: queue_process(p)
     elif action == "reset":
         for p in paths: reset_one(p)
+    elif action == pc.CLEAN_SUBTITLES_MODE:
+        return {"ok": True, "action": action, **queue_clean_subtitles(paths)}
     else: raise HTTPException(400, "Unknown bulk action")
     return {"ok": True, "count": len(paths), "action": action}
+
+
+@app.post("/api/bulk")
+async def bulk(request: Request, _: bool = Depends(auth)):
+    body = await request.json(); action = str(body.get("action", "")); raw_paths = body.get("paths") or []
+    paths = [safe_media_path(str(x)) for x in raw_paths]
+    return run_bulk_action(action, paths)
+
+
+# --- CLEAN subtitle library backfill ---------------------------------------------------
+# "Processed" = any final result of a normal run, including "no detections".
+
+
+def clean_subtitle_backfill_candidates(history: dict) -> list[str]:
+    """Paths of processed titles whose state does not record an embedded CLEAN subtitle."""
+    processed = {"applied", "dialogue-applied", "clean-exists", "skipped-clean-exists", *pc.NO_PROFANITY_STATUSES}
+    out = []
+    for path, rec in (history or {}).items():
+        if not isinstance(rec, dict) or str(rec.get("status") or "") not in processed:
+            continue
+        sub = rec.get("clean_subtitle")
+        if isinstance(sub, dict) and sub.get("status") == pc.CLEAN_SUBTITLES_APPLIED_STATUS:
+            continue
+        out.append(str(path))
+    return out
+
+
+def _clean_subtitle_backfill_history(cfg: dict) -> dict:
+    """Current library rows (state.json + markers, file present, fingerprint current)."""
+    return _current_media_history(cfg, read_json(STATE, {}).get("files", {}))
+
+
+def clean_subtitle_backfill_status(count: bool = True) -> dict:
+    """Availability (with reason) and, unless ``count`` is false, the backfill candidate count."""
+    cfg = pc.load_config(CONFIG)
+    reason = pc.clean_subtitle_unavailable_reason(cfg)
+    candidates = len(clean_subtitle_backfill_candidates(_clean_subtitle_backfill_history(cfg))) if count else None
+    return {"available": reason is None, "reason": reason, "count": candidates}
+
+
+def queue_clean_subtitle_backfill(confirm: bool) -> dict:
+    if confirm is not True:
+        raise HTTPException(400, "Confirm the backfill before queueing CLEAN subtitle jobs")
+    cfg = pc.load_config(CONFIG)
+    paths = [Path(p) for p in clean_subtitle_backfill_candidates(_clean_subtitle_backfill_history(cfg))]
+    return {"ok": True, **queue_clean_subtitles(paths)}
+
+
+@app.get("/api/clean-subtitles/backfill")
+def clean_subtitles_backfill_count(count: bool = True, _: bool = Depends(auth)):
+    return clean_subtitle_backfill_status(count=count)
+
+
+@app.post("/api/clean-subtitles/backfill")
+async def clean_subtitles_backfill(request: Request, _: bool = Depends(auth)):
+    body = await request.json()
+    return queue_clean_subtitle_backfill(bool(body.get("confirm")) if isinstance(body, dict) else False)
 
 
 @app.get("/api/reports")
@@ -807,6 +904,7 @@ def settings_payload(cfg: dict) -> dict:
         "subtitle_assist": subtitle,
         "review_mode": cfg.get("review_mode", {}),
         "clean_track": cfg.get("clean_track", {}),
+        "clean_subtitle": cfg.get("clean_subtitle", {}),
         "processing_schedule": cfg.get("processing_schedule", {}),
         "plex_activity": cfg.get("plex_activity", {}),
         "arr_integrations": arrs,
@@ -871,6 +969,21 @@ def _number_into(dst: dict, src: dict, key: str, cast=float, minimum=None, maxim
     if minimum is not None: v = max(minimum, v)
     if maximum is not None: v = min(maximum, v)
     dst[key] = v
+
+
+def clean_subtitle_settings_into(raw: dict, body: dict) -> None:
+    """Merge a Settings ``clean_subtitle`` section into the raw config (strings trimmed,
+    bools coerced, unknown mask styles fall back to asterisks, blank title to the default)."""
+    body = body or {}; cs = raw.setdefault("clean_subtitle", {})
+    defaults = pc.DEFAULT_CONFIG["clean_subtitle"]
+    _bool_into(cs, body, "enabled")
+    for k in ("title", "language"):
+        if k in body: cs[k] = str(body[k] or "").strip()
+        if k in cs and not cs[k]: cs[k] = defaults[k]
+    if "mask_style" in body:
+        style = str(body["mask_style"] or "").strip()
+        cs["mask_style"] = style if style in subassist.MASK_STYLES else defaults["mask_style"]
+    for k in ("make_default", "place_first"): _bool_into(cs, body, k)
 
 
 @app.post("/api/settings")
@@ -993,6 +1106,7 @@ async def save_settings(request: Request, _: bool = Depends(auth)):
             if k in bct: ct[k]=str(bct[k]).strip()
         for k in ("make_default","place_clean_first","replace_existing_clean","reprocess_existing_clean"):_bool_into(ct,bct,k)
         if not ct.get("title"): ct["title"]="English - CLEAN"
+    if "clean_subtitle" in body: clean_subtitle_settings_into(raw, body.get("clean_subtitle") or {})
     if "processing_schedule" in body: raw["processing_schedule"]=pc.deep_merge(raw.get("processing_schedule",{}),body["processing_schedule"])
     if "plex_activity" in body: raw["plex_activity"]=pc.deep_merge(raw.get("plex_activity",{}),body["plex_activity"])
 
@@ -1428,7 +1542,7 @@ def _filesystem_series_items(cfg: dict, history_files: dict) -> list[dict]:
         title, year = _pretty_media_name(show_root.name)
         recs = [_state_for_path(history_files, str(x)) for x in files]
         cleaned = sum(1 for rec in recs if _normalize_media_status(rec.get("status")) in clean_terminal)
-        no_prof = sum(1 for rec in recs if _normalize_media_status(rec.get("status")) == "no-detections")
+        no_prof = sum(1 for rec in recs if _normalize_media_status(rec.get("status")) in pc.NO_PROFANITY_STATUSES)
         failed = sum(1 for rec in recs if _normalize_media_status(rec.get("status")) in {"error", "cancelled"})
         touched = sum(1 for rec in recs if rec.get("status"))
         items.append({
@@ -1502,7 +1616,7 @@ def _filesystem_series_detail(cfg: dict, history_files: dict, item_id: int) -> d
         })
     episodes.sort(key=lambda ep: (ep.get("season") if ep.get("season") is not None else 9999, ep.get("episode") if ep.get("episode") is not None else 9999, str(ep.get("title", "")).lower()))
     cleaned = sum(1 for ep in episodes if ep["censorarr_status"] in {"applied", "clean-exists", "skipped-clean-exists"})
-    no_prof = sum(1 for ep in episodes if ep["censorarr_status"] == "no-detections")
+    no_prof = sum(1 for ep in episodes if ep["censorarr_status"] in pc.NO_PROFANITY_STATUSES)
     failed = sum(1 for ep in episodes if ep["censorarr_status"] in {"error", "cancelled"})
     return {
         "kind": "series", **item, "runtime": None, "certification": "", "genres": [], "network": "",
@@ -1625,7 +1739,7 @@ def media_catalog(kind: str = Query("movies", pattern="^(movies|series)$"), forc
                 related = _records_under_root(history_files, root)
                 clean_terminal = {"applied", "clean-exists", "skipped-clean-exists"}
                 cleaned = sum(1 for rec in related if _normalize_media_status(rec.get("status")) in clean_terminal)
-                no_profanity = sum(1 for rec in related if _normalize_media_status(rec.get("status")) == "no-detections")
+                no_profanity = sum(1 for rec in related if _normalize_media_status(rec.get("status")) in pc.NO_PROFANITY_STATUSES)
                 failed = sum(1 for rec in related if _normalize_media_status(rec.get("status")) in {"error", "cancelled"})
                 stats = x.get("statistics") or {}
                 sid = x.get("id")
@@ -1720,7 +1834,7 @@ def media_detail(kind: str = Query(..., pattern="^(movie|series)$"), id: int = Q
                 })
             stats = x.get("statistics") or {}
             cleaned = sum(1 for ep in episodes if ep["censorarr_status"] in {"applied", "clean-exists", "skipped-clean-exists"})
-            no_prof = sum(1 for ep in episodes if ep["censorarr_status"] == "no-detections")
+            no_prof = sum(1 for ep in episodes if ep["censorarr_status"] in pc.NO_PROFANITY_STATUSES)
             failed = sum(1 for ep in episodes if ep["censorarr_status"] in {"error", "cancelled"})
             return {
                 "kind": "series", "source": "sonarr", "id": id, "title": x.get("title") or "Untitled", "year": x.get("year"),

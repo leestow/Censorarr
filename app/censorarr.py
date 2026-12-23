@@ -120,6 +120,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "place_clean_first": True,
         "replace_existing_clean": True, "reprocess_existing_clean": False, "codec": "auto",
     },
+    # Optional CLEAN subtitle: a masked copy of the subtitle Subtitle Assist picks. Off by default;
+    # requires subtitle_assist.enabled. An existing clean subtitle is always replaced.
+    "clean_subtitle": {
+        "enabled": False, "title": "English - CLEAN", "language": "eng",
+        "mask_style": "asterisks", "make_default": False, "place_first": True,
+    },
     "safety": {
         "validate_output": True, "duration_tolerance_seconds": 2.0,
         "preserve_owner_mode": True, "backup_original": False,
@@ -357,6 +363,10 @@ def marker_write(media: Path, cfg: dict, status: str, rating: str|None=None, rep
     if not cfg.get("marker", {}).get("enabled", True) or cfg.get("dry_run", True): return
     mp=marker_path(media,cfg); data=marker_load(media,cfg); data.setdefault("files", {})
     data["files"][media.name] = {"done":True,"status":status,"rating":rating,"media_type":media_type_for(media,cfg),"fingerprint":fingerprint(media),"version":VERSION,"completed_at":time.strftime("%Y-%m-%dT%H:%M:%S%z"),"report":report}
+    marker_save(mp, data)
+
+def marker_save(mp: Path, data: dict) -> None:
+    """Atomically write marker ``data`` to the marker file ``mp``."""
     tmp=mp.with_suffix(mp.suffix+".tmp"); tmp.write_text(json.dumps(data,indent=2),encoding="utf-8"); os.replace(tmp,mp)
 
 def _plex_get(cfg: dict, path: str, rcfg: dict | None = None) -> dict:
@@ -1400,82 +1410,195 @@ def build_mute_filter(ranges: list[tuple[float, float]]) -> str:
     return ",".join(filters)
 
 
-def remux_with_clean_track(src: Path, out: Path, audio_rel: int, probe: dict, ranges: list[tuple[float, float]], cfg: dict, progress_callback=None) -> None:
+@dataclass(frozen=True)
+class CleanAudioRequest:
+    """Build a CLEAN audio track from source audio stream ``audio_rel`` with ``ranges`` muted."""
+    audio_rel: int
+    ranges: list[tuple[float, float]]
+
+
+@dataclass(frozen=True)
+class CleanSubtitleRequest:
+    """Embed the SRT file ``srt_path`` as the CLEAN subtitle (see ``cfg["clean_subtitle"]``)."""
+    srt_path: Path
+
+
+# Subtitle dispositions re-applied when the CLEAN subtitle takes over "default".
+_COPYABLE_DISPOSITIONS = ("forced", "hearing_impaired", "visual_impaired", "comment", "lyrics", "karaoke",
+                          "original", "dub", "captions", "descriptions", "metadata")
+
+
+def remux_clean_tracks(src: Path, out: Path, probe: dict, cfg: dict,
+                       clean_audio: CleanAudioRequest | None = None, progress_callback=None,
+                       clean_subtitle: CleanSubtitleRequest | None = None) -> None:
+    """Remux ``src`` into ``out`` adding the requested clean tracks in a single pass.
+
+    Every original stream is stream-copied in its original order. With ``clean_audio``
+    an existing CLEAN audio is replaced by a newly encoded one; without it all audio
+    streams, including an existing CLEAN audio, are kept as copies. Pair with
+    ``validate_output(..., expect_clean_audio=clean_audio is not None)``.
+
+    With ``clean_subtitle`` any existing CLEAN subtitle is dropped and the given SRT is
+    added (SRT in Matroska, mov_text in MP4/M4V) with ``clean_subtitle`` title/language,
+    first among subtitles when ``place_first``, default only when ``make_default`` and
+    never forced. Pair with ``validate_clean_subtitle``.
+    """
     clean_cfg = cfg["clean_track"]
     title = str(clean_cfg.get("title", "English - CLEAN"))
-    existing = find_clean_audio_streams(probe, title)
-    replace = bool(clean_cfg.get("replace_existing_clean", True))
-    if existing and not replace:
-        raise RuntimeError(f"Clean track already exists and replace_existing_clean=false: {title}")
-
     audio_streams = [s for s in probe.get("streams", []) if s.get("codec_type") == "audio"]
-    excluded_global_indices = [int(s["index"]) for s, _rel in existing] if replace else []
-    remaining_audio_count = len(audio_streams) - len(excluded_global_indices)
-    channels = int(audio_streams[audio_rel].get("channels") or 2)
-    codec, codec_args = choose_clean_codec(src, channels, str(clean_cfg.get("codec", "auto")))
-    filt = build_mute_filter(ranges)
-
+    excluded_global_indices: list[int] = []
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-i", str(src)]
-    cmd += ["-filter_complex", f"[0:a:{audio_rel}]{filt}[clean]"]
+    mp4 = src.suffix.lower() in {".mp4", ".m4v"}
+    streams = sorted(probe.get("streams", []), key=lambda x: int(x.get("index", 0)))
+    sub_cfg = cfg.get("clean_subtitle", {}) or {}
+    sub_place_first = False
+    retained_subs: list[dict] = []
+    if clean_subtitle is not None:
+        cmd += ["-i", str(clean_subtitle.srt_path)]
+        existing_subs = subassist.find_clean_subtitle_streams(probe, cfg)
+        excluded_global_indices += [int(s["index"]) for s, _rel in existing_subs]
+        retained_subs = [st for st in streams if st.get("codec_type") == "subtitle"
+                         and int(st.get("index", 0)) not in excluded_global_indices]
+        sub_place_first = bool(sub_cfg.get("place_first", True))
+
+    if clean_audio is not None:
+        audio_rel = clean_audio.audio_rel
+        existing = find_clean_audio_streams(probe, title)
+        replace = bool(clean_cfg.get("replace_existing_clean", True))
+        if existing and not replace:
+            raise RuntimeError(f"Clean track already exists and replace_existing_clean=false: {title}")
+        excluded_audio = [int(s["index"]) for s, _rel in existing] if replace else []
+        # += keeps the CLEAN-subtitle exclusions from a combined audio+subtitle pass.
+        excluded_global_indices += excluded_audio
+        remaining_audio_count = len(audio_streams) - len(excluded_audio)
+        channels = int(audio_streams[audio_rel].get("channels") or 2)
+        codec, codec_args = choose_clean_codec(src, channels, str(clean_cfg.get("codec", "auto")))
+        filt = build_mute_filter(clean_audio.ranges)
+        cmd += ["-filter_complex", f"[0:a:{audio_rel}]{filt}[clean]"]
 
     # Plex does not reliably honor the MKV default-audio flag. It generally chooses
     # the first audio stream matching the account's preferred language instead.
     # When requested, insert CLEAN immediately before the first retained original
     # audio stream while preserving the relative order of every other input stream.
-    place_clean_first = bool(clean_cfg.get("place_clean_first", True))
-    clean_audio_rel = 0 if place_clean_first else remaining_audio_count
+    place_clean_first = clean_audio is not None and bool(clean_cfg.get("place_clean_first", True))
     clean_mapped = False
-    for stream in sorted(probe.get("streams", []), key=lambda x: int(x.get("index", 0))):
+    sub_mapped = False
+    for stream in streams:
         gi = int(stream.get("index", 0))
         if gi in excluded_global_indices:
             continue
         if place_clean_first and not clean_mapped and stream.get("codec_type") == "audio":
             cmd += ["-map", "[clean]"]
             clean_mapped = True
+        if sub_place_first and not sub_mapped and stream.get("codec_type") == "subtitle":
+            cmd += ["-map", "1:0"]
+            sub_mapped = True
         cmd += ["-map", f"0:{gi}"]
-    if not clean_mapped:
+    if clean_audio is not None and not clean_mapped:
         cmd += ["-map", "[clean]"]
+    if clean_subtitle is not None and not sub_mapped:
+        cmd += ["-map", "1:0"]
 
     cmd += ["-c", "copy"]
-    cmd += [f"-c:a:{clean_audio_rel}", codec]
-    if codec_args:
-        # Convert generic -b:a into stream-specific option.
-        for i in range(0, len(codec_args), 2):
-            opt, val = codec_args[i], codec_args[i + 1]
-            if opt == "-b:a":
-                cmd += [f"-b:a:{clean_audio_rel}", val]
-            else:
-                cmd += [opt, val]
-    cmd += [f"-metadata:s:a:{clean_audio_rel}", f"title={title}"]
-    # MP4/M4V stream names are exposed by ffprobe as handler_name rather than title.
-    # Write both fields so the CLEAN track is visible to players and can be validated.
-    if src.suffix.lower() in {".mp4", ".m4v"}:
-        cmd += [f"-metadata:s:a:{clean_audio_rel}", f"handler_name={title}"]
-    cmd += [f"-metadata:s:a:{clean_audio_rel}", f"language={clean_cfg.get('language', 'eng')}"]
-    if bool(clean_cfg.get("make_default", False)):
-        # Unset every original default and mark CLEAN default. This helps players that
-        # honor dispositions, while CLEAN-first handles Plex's language-first behavior.
-        total_audio_count = remaining_audio_count + 1
-        for i in range(total_audio_count):
-            cmd += [f"-disposition:a:{i}", "0"]
-        cmd += [f"-disposition:a:{clean_audio_rel}", "default"]
-    else:
-        cmd += [f"-disposition:a:{clean_audio_rel}", "0"]
+    if clean_audio is not None:
+        clean_audio_rel = 0 if place_clean_first else remaining_audio_count
+        cmd += [f"-c:a:{clean_audio_rel}", codec]
+        if codec_args:
+            # Convert generic -b:a into stream-specific option.
+            for i in range(0, len(codec_args), 2):
+                opt, val = codec_args[i], codec_args[i + 1]
+                if opt == "-b:a":
+                    cmd += [f"-b:a:{clean_audio_rel}", val]
+                else:
+                    cmd += [opt, val]
+        cmd += [f"-metadata:s:a:{clean_audio_rel}", f"title={title}"]
+        # MP4/M4V stream names are exposed by ffprobe as handler_name rather than title.
+        # Write both fields so the CLEAN track is visible to players and can be validated.
+        if mp4:
+            cmd += [f"-metadata:s:a:{clean_audio_rel}", f"handler_name={title}"]
+        cmd += [f"-metadata:s:a:{clean_audio_rel}", f"language={clean_cfg.get('language', 'eng')}"]
+        if bool(clean_cfg.get("make_default", False)):
+            # Unset every original default and mark CLEAN default. This helps players that
+            # honor dispositions, while CLEAN-first handles Plex's language-first behavior.
+            total_audio_count = remaining_audio_count + 1
+            for i in range(total_audio_count):
+                cmd += [f"-disposition:a:{i}", "0"]
+            cmd += [f"-disposition:a:{clean_audio_rel}", "default"]
+        else:
+            cmd += [f"-disposition:a:{clean_audio_rel}", "0"]
+    if clean_subtitle is not None:
+        sub_rel = 0 if sub_place_first else len(retained_subs)
+        sub_title = subassist.clean_subtitle_title(cfg)
+        cmd += [f"-c:s:{sub_rel}", "mov_text" if mp4 else "srt"]
+        cmd += [f"-metadata:s:s:{sub_rel}", f"title={sub_title}"]
+        if mp4:
+            cmd += [f"-metadata:s:s:{sub_rel}", f"handler_name={sub_title}"]
+        cmd += [f"-metadata:s:s:{sub_rel}", f"language={sub_cfg.get('language', 'eng')}"]
+        if bool(sub_cfg.get("make_default", False)):
+            # Clear default on every original subtitle (keeping forced and other flags)
+            # so the CLEAN subtitle is the only default.
+            for i, st in enumerate(retained_subs):
+                out_rel = i + 1 if sub_place_first else i
+                flags = [k for k, v in (st.get("disposition") or {}).items() if v and k in _COPYABLE_DISPOSITIONS]
+                cmd += [f"-disposition:s:{out_rel}", "+".join(flags) or "0"]
+            clean_disposition = "default"
+        elif mp4 and not any((st.get("disposition") or {}).get("default") for st in retained_subs):
+            # The MP4 muxer always enables one subtitle track (ffprobe: "default") when none is
+            # default, picking the first subtitle, and no ffmpeg option prevents it. Give that
+            # flag to CLEAN so no original subtitle's flags change.
+            clean_disposition = "default"
+        else:
+            clean_disposition = "0"
+        cmd += [f"-disposition:s:{sub_rel}", clean_disposition]
     cmd += [str(out)]
     run_ffmpeg_progress(cmd, duration_of(probe), progress_callback)
 
 
-def validate_output(src_probe: dict, out_probe: dict, cfg: dict) -> None:
+def remux_with_clean_track(src: Path, out: Path, audio_rel: int, probe: dict, ranges: list[tuple[float, float]], cfg: dict, progress_callback=None,
+                           clean_subtitle: CleanSubtitleRequest | None = None) -> None:
+    """Remux adding a CLEAN audio track, plus the CLEAN subtitle when given (the full-pipeline remux).
+
+    The worker wraps this function (dialogue enhancement); wrappers must forward ``clean_subtitle``.
+    """
+    remux_clean_tracks(src, out, probe, cfg, clean_audio=CleanAudioRequest(audio_rel, ranges),
+                       progress_callback=progress_callback, clean_subtitle=clean_subtitle)
+
+
+def _audio_stream_signature(probe: dict) -> list[tuple[str, str, str, str]]:
+    """Identity of each audio stream that a stream-copy remux must leave unchanged."""
+    sig = []
+    for s in probe.get("streams", []):
+        if s.get("codec_type") != "audio":
+            continue
+        tags = s.get("tags", {}) or {}
+        sig.append((
+            str(s.get("codec_name", "")),
+            str(tags.get("language", "")),
+            str(tags.get("title", "")),
+            str(tags.get("handler_name", "")),
+        ))
+    return sig
+
+
+def validate_output(src_probe: dict, out_probe: dict, cfg: dict, expect_clean_audio: bool = True) -> None:
+    """Validate a CLEAN remux before it replaces the original.
+
+    With ``expect_clean_audio`` (the default) exactly one CLEAN audio track must exist
+    and the original audio streams (minus any replaced CLEAN) must be retained. Without
+    it, the remux only added other clean tracks, so every audio stream, including an
+    existing CLEAN audio, must come through unchanged.
+    """
     title = str(cfg["clean_track"].get("title", "English - CLEAN"))
-    clean = find_clean_audio_streams(out_probe, title)
-    if len(clean) != 1:
-        raise RuntimeError(f"Validation failed: expected exactly one clean track titled {title!r}, found {len(clean)}")
-    clean_stream, clean_rel = clean[0]
-    clean_cfg = cfg.get("clean_track", {})
-    if bool(clean_cfg.get("place_clean_first", True)) and clean_rel != 0:
-        raise RuntimeError(f"Validation failed: CLEAN audio was expected first but is audio stream {clean_rel}")
-    if bool(clean_cfg.get("make_default", False)) and not bool((clean_stream.get("disposition") or {}).get("default")):
-        raise RuntimeError("Validation failed: CLEAN audio was expected to be marked default")
+    if expect_clean_audio:
+        clean = find_clean_audio_streams(out_probe, title)
+        if len(clean) != 1:
+            raise RuntimeError(f"Validation failed: expected exactly one clean track titled {title!r}, found {len(clean)}")
+        clean_stream, clean_rel = clean[0]
+        clean_cfg = cfg.get("clean_track", {})
+        if bool(clean_cfg.get("place_clean_first", True)) and clean_rel != 0:
+            raise RuntimeError(f"Validation failed: CLEAN audio was expected first but is audio stream {clean_rel}")
+        if bool(clean_cfg.get("make_default", False)) and not bool((clean_stream.get("disposition") or {}).get("default")):
+            raise RuntimeError("Validation failed: CLEAN audio was expected to be marked default")
     src_v = [s for s in src_probe.get("streams", []) if s.get("codec_type") == "video"]
     out_v = [s for s in out_probe.get("streams", []) if s.get("codec_type") == "video"]
     if len(src_v) != len(out_v):
@@ -1487,12 +1610,64 @@ def validate_output(src_probe: dict, out_probe: dict, cfg: dict) -> None:
     tol = float(cfg["safety"].get("duration_tolerance_seconds", 2.0))
     if dur_a and dur_b and abs(dur_a - dur_b) > tol:
         raise RuntimeError(f"Validation failed: duration changed by {abs(dur_a-dur_b):.2f}s")
+    if not expect_clean_audio:
+        if _audio_stream_signature(src_probe) != _audio_stream_signature(out_probe):
+            raise RuntimeError("Validation failed: audio streams were expected to be unchanged")
+        return
     src_audio = [s for s in src_probe.get("streams", []) if s.get("codec_type") == "audio"]
     out_audio = [s for s in out_probe.get("streams", []) if s.get("codec_type") == "audio"]
     src_existing = find_clean_audio_streams(src_probe, title)
     expected = len(src_audio) - len(src_existing) + 1
     if len(out_audio) != expected:
         raise RuntimeError(f"Validation failed: expected {expected} audio streams, found {len(out_audio)}")
+
+
+def _subtitle_stream_signature(probe: dict, cfg: dict, with_default: bool = True) -> list[tuple]:
+    """Identity and flags of each non-CLEAN subtitle stream that a remux must carry over unchanged
+    (``with_default=False`` when ``make_default`` intentionally clears their default flag)."""
+    sig = []
+    for s in probe.get("streams", []):
+        if s.get("codec_type") != "subtitle" or subassist.is_clean_subtitle(s, cfg):
+            continue
+        tags = s.get("tags", {}) or {}
+        disp = s.get("disposition", {}) or {}
+        sig.append((str(s.get("codec_name", "")), str(tags.get("language", "")), str(tags.get("title", "")),
+                    bool(disp.get("forced")), bool(disp.get("default")) if with_default else None))
+    return sig
+
+
+def validate_clean_subtitle(src_probe: dict, out_probe: dict, cfg: dict) -> None:
+    """Validate a remux that added a CLEAN subtitle (``CleanSubtitleRequest``).
+
+    Exactly one CLEAN subtitle, first among subtitles when ``place_first``, default only
+    when ``make_default``, never forced, and every other subtitle stream preserved.
+    Use alongside ``validate_output``, which checks video, audio and duration.
+    """
+    sub_cfg = cfg.get("clean_subtitle", {}) or {}
+    title = subassist.clean_subtitle_title(cfg)
+    clean = subassist.find_clean_subtitle_streams(out_probe, cfg)
+    if len(clean) != 1:
+        raise RuntimeError(f"Validation failed: expected exactly one clean subtitle titled {title!r}, found {len(clean)}")
+    stream, rel = clean[0]
+    if bool(sub_cfg.get("place_first", True)) and rel != 0:
+        raise RuntimeError(f"Validation failed: CLEAN subtitle was expected first but is subtitle stream {rel}")
+    disp = stream.get("disposition") or {}
+    make_default = bool(sub_cfg.get("make_default", False))
+    others = [st for st in out_probe.get("streams", []) if st.get("codec_type") == "subtitle" and st is not stream]
+    others_default = any((st.get("disposition") or {}).get("default") for st in others)
+    # MP4 always enables one subtitle track (reported as default); when no original subtitle
+    # holds it, the remux gives it to CLEAN rather than change an original.
+    mp4 = str((out_probe.get("format") or {}).get("format_name", "")).startswith("mov,mp4")
+    expect_default = make_default or (mp4 and not others_default)
+    if bool(disp.get("default")) != expect_default:
+        raise RuntimeError("Validation failed: CLEAN subtitle default flag does not match clean_subtitle.make_default")
+    if bool(disp.get("forced")):
+        raise RuntimeError("Validation failed: CLEAN subtitle must not be forced")
+    if make_default and others_default:
+        raise RuntimeError("Validation failed: another subtitle is still default although clean_subtitle.make_default is on")
+    if (_subtitle_stream_signature(src_probe, cfg, with_default=not make_default)
+            != _subtitle_stream_signature(out_probe, cfg, with_default=not make_default)):
+        raise RuntimeError("Validation failed: original subtitle streams (or their flags) were not preserved")
 
 
 def preserve_metadata(src_stat: os.stat_result, temp_out: Path, cfg: dict) -> None:
@@ -1522,10 +1697,10 @@ def report_name(path: Path) -> str:
     return f"{safe}-{h}"
 
 
-def write_report(path: Path, cfg: dict, payload: dict) -> Path:
+def write_report(path: Path, cfg: dict, payload: dict, name_suffix: str = "") -> Path:
     report_dir = Path(cfg["reports"].get("directory", "/config/reports"))
     report_dir.mkdir(parents=True, exist_ok=True)
-    base = report_dir / (report_name(path) + ".json")
+    base = report_dir / (report_name(path) + name_suffix + ".json")
     base.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     txt = base.with_suffix(".txt")
     lines = [
@@ -1545,8 +1720,25 @@ def write_report(path: Path, cfg: dict, payload: dict) -> Path:
         lines.append(
             f"{fmt_time(float(d['start']))}  {d['source']:<11}  {d['matched_id']:<20}  {d['text']!r}{extra}"
         )
+    lines += clean_subtitle_report_lines(payload.get("clean_subtitle"))
     txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return txt
+
+
+def clean_subtitle_report_lines(section: dict | None) -> list[str]:
+    """Text-report summary of a ``clean_subtitle`` report section (see ``CleanSubtitle.report_section``)."""
+    if not section or not section.get("enabled"):
+        return []
+    src = section.get("source") or {}
+    if src:
+        where = src.get("path") or f"embedded subtitle #{src.get('relative_index')} {src.get('title') or ''}".strip()
+    else:
+        where = "none (no usable text subtitle)"
+    lines = ["", "Clean subtitle" + (" (subtitle-only clean)" if section.get("subtitles_only") else ""),
+             f"Source: {where}", f"Masks: {section.get('mask_count', 0)}"]
+    for m in section.get("masks", []):
+        lines.append(f"{fmt_time(float(m['cue_start']))}  subtitle-mask  {m['matched_id']:<20}  {m['original']!r} -> {m['masked']!r}")
+    return lines
 
 
 def config_signature(cfg: dict, profanity_path: Path) -> str:
@@ -1599,9 +1791,7 @@ def process_file(path: Path, cfg: dict, model: WhisperModel, matcher: ProfanityM
         return {"status": "skipped-clean-exists"}
 
     audio_stream, audio_rel = select_audio_stream(src_probe, cfg.get("audio_track", "auto"))
-    workroot = Path("/work")
-    workroot.mkdir(parents=True, exist_ok=True)
-    workdir = Path(tempfile.mkdtemp(prefix="censorarr-", dir=str(workroot)))
+    workdir = _work_dir("censorarr-")
     # The normal pass and rescue/subtitle passes can share one source-file read. Keep the
     # extracted audio in a fingerprinted cache until the job succeeds so a stopped/failed
     # retry does not spend another minute re-extracting the same movie.
@@ -1693,6 +1883,9 @@ def process_file(path: Path, cfg: dict, model: WhisperModel, matcher: ProfanityM
                 continue
             detections.append(d)
         ranges = merge_mute_ranges(detections, cfg, words=words, audio_path=mono)
+        clean_sub = (build_clean_subtitle(path, src_probe, cfg, matcher, workdir)
+                     if clean_subtitle_unavailable_reason(cfg) is None else None)
+        remux_kind = clean_remux_kind(ranges, clean_sub)
 
         payload = {
             "version": VERSION, "file": str(path), "dry_run": bool(cfg.get("dry_run", True)),
@@ -1704,6 +1897,8 @@ def process_file(path: Path, cfg: dict, model: WhisperModel, matcher: ProfanityM
             "rescue_windows": windows, "subtitle_assist": subtitle_details,
             "audio_stream": {k: audio_stream.get(k) for k in ("index", "codec_name", "channels", "channel_layout", "tags")},
         }
+        if clean_sub is not None:
+            payload["clean_subtitle"] = clean_sub.report_section(subtitles_only=remux_kind == REMUX_SUBTITLE_ONLY)
         if cfg["reports"].get("keep_transcript_json", True):
             payload["transcript_words"] = words
         if cfg["reports"].get("keep_rescue_details", True):
@@ -1721,50 +1916,111 @@ def process_file(path: Path, cfg: dict, model: WhisperModel, matcher: ProfanityM
             update_heartbeat("awaiting-review", str(path), progress=100, detections=len(detections), report=str(report))
             analysis_ok = True
             return {"status": "awaiting-review", "report": str(report), "detections": len(detections)}
-        if not ranges:
+        if remux_kind is None:
             logging.info("No profanity detections; no clean track added")
             update_heartbeat("completed", str(path), progress=100, detections=0)
             analysis_ok = True
             return {"status": "no-detections", "report": str(report)}
 
-        suffix = path.suffix
-        temp_out = path.with_name(path.name + ".censorarr.tmp" + suffix)
-        if temp_out.exists():
-            temp_out.unlink()
-        logging.info("Building clean track (%d mute ranges) into temporary output", len(ranges))
-        update_heartbeat("remuxing", str(path), progress=0, normal_count=len(normal), rescue_count=len(rescue_det), mute_ranges=len(ranges))
-        remux_with_clean_track(
-            path, temp_out, audio_rel, src_probe, ranges, cfg,
-            progress_callback=lambda pct: update_heartbeat("remuxing", str(path), progress=pct, normal_count=len(normal), rescue_count=len(rescue_det), mute_ranges=len(ranges))
+        heartbeat_extra = {"normal_count": len(normal), "rescue_count": len(rescue_det), "mute_ranges": len(ranges)}
+        status = apply_clean_remux(
+            path, src_stat, src_probe, cfg, remux_kind, audio_rel=audio_rel, ranges=ranges, clean_sub=clean_sub,
+            progress_callback=lambda pct: update_heartbeat("remuxing", str(path), progress=pct, **heartbeat_extra),
         )
-        update_heartbeat("validating", str(path), progress=0)
-        out_probe = ffprobe(temp_out)
-        if cfg["safety"].get("validate_output", True):
-            validate_output(src_probe, out_probe, cfg)
-        update_heartbeat("validating", str(path), progress=100)
-        preserve_metadata(src_stat, temp_out, cfg)
-
-        if cfg["safety"].get("backup_original", False):
-            backup = path.with_name(path.name + ".preclean.bak")
-            if backup.exists():
-                raise RuntimeError(f"Backup already exists: {backup}")
-            os.replace(path, backup)
-            try:
-                os.replace(temp_out, path)
-            except Exception:
-                os.replace(backup, path)
-                raise
-            logging.info("Original retained as backup: %s", backup)
-        else:
-            os.replace(temp_out, path)
-        logging.info("SUCCESS: added/replaced clean track: %s", path)
         update_heartbeat("completed", str(path), progress=100, detections=len(detections))
         analysis_ok = True
-        return {"status": "applied", "report": str(report), "detections": len(detections)}
+        result = {"status": status, "report": str(report), "detections": len(detections)}
+        if clean_sub is not None:
+            result["clean_subtitle_masks"] = len(clean_sub.masks)
+            result["clean_subtitle_embedded"] = clean_sub.srt_path is not None
+        return result
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
         if analysis_ok and cache_dir and not bool((cfg.get("audio_cache", {}) or {}).get("keep_after_success", False)):
             shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+REMUX_CLEAN_AUDIO = "clean-audio"
+REMUX_SUBTITLE_ONLY = "subtitle-only"
+SUBTITLE_ONLY_STATUS = "subtitle-only-clean"
+# Final results where profanity analysis found nothing to mute in the audio.
+NO_PROFANITY_STATUSES = frozenset({"no-detections", SUBTITLE_ONLY_STATUS})
+
+
+def clean_remux_kind(ranges: list[tuple[float, float]], clean_sub: "CleanSubtitle | None") -> str | None:
+    """What a CLEAN remux should do after detection.
+
+    ``REMUX_CLEAN_AUDIO`` when there are mute ranges (the CLEAN subtitle, if one could be
+    built, always comes along, even with zero masks); ``REMUX_SUBTITLE_ONLY`` when only the
+    subtitle has masks; ``None`` when there is nothing to clean and the file stays untouched.
+    """
+    if ranges:
+        return REMUX_CLEAN_AUDIO
+    if clean_sub is not None and clean_sub.srt_path is not None and clean_sub.masks:
+        return REMUX_SUBTITLE_ONLY
+    return None
+
+
+def apply_clean_remux(path: Path, src_stat: os.stat_result, src_probe: dict, cfg: dict, kind: str, *,
+                      audio_rel: int, ranges: list[tuple[float, float]], clean_sub: "CleanSubtitle | None",
+                      progress_callback=None) -> str:
+    """Build, validate and swap in the CLEAN remux decided by ``clean_remux_kind``.
+
+    Returns the job status: ``applied`` (CLEAN audio, plus the CLEAN subtitle when one was
+    built) or ``SUBTITLE_ONLY_STATUS`` (CLEAN subtitle only; audio streams copied as-is).
+    The CLEAN-audio path goes through ``remux_with_clean_track``/``validate_output`` so the
+    worker's wrappers (e.g. dialogue enhancement) still apply.
+    """
+    sub_req = CleanSubtitleRequest(clean_sub.srt_path) if clean_sub is not None and clean_sub.srt_path is not None else None
+    temp_out = path.with_name(path.name + ".censorarr.tmp" + path.suffix)
+    if temp_out.exists():
+        temp_out.unlink()
+    update_heartbeat("remuxing", str(path), progress=0)
+    if kind == REMUX_CLEAN_AUDIO:
+        logging.info("Building clean track (%d mute ranges)%s into temporary output", len(ranges),
+                     " with CLEAN subtitle" if sub_req else "")
+        extra = {"clean_subtitle": sub_req} if sub_req is not None else {}
+        remux_with_clean_track(path, temp_out, audio_rel, src_probe, ranges, cfg,
+                               progress_callback=progress_callback, **extra)
+    elif kind == REMUX_SUBTITLE_ONLY and sub_req is not None:
+        logging.info("No audio detections; building subtitle-only clean (%d masks)", len(clean_sub.masks))
+        remux_clean_tracks(path, temp_out, src_probe, cfg, clean_audio=None,
+                           progress_callback=progress_callback, clean_subtitle=sub_req)
+    else:
+        raise ValueError(f"Nothing to remux for kind {kind!r}")
+    validate_and_replace(path, temp_out, src_stat, src_probe, cfg,
+                         expect_clean_audio=kind == REMUX_CLEAN_AUDIO, expect_clean_subtitle=sub_req is not None)
+    if kind == REMUX_CLEAN_AUDIO:
+        logging.info("SUCCESS: added/replaced clean track%s: %s", " and CLEAN subtitle" if sub_req else "", path)
+        return "applied"
+    logging.info("SUCCESS: subtitle-only clean (CLEAN subtitle added/replaced): %s", path)
+    return SUBTITLE_ONLY_STATUS
+
+
+def validate_and_replace(path: Path, temp_out: Path, src_stat: os.stat_result, src_probe: dict, cfg: dict, *,
+                         expect_clean_audio: bool, expect_clean_subtitle: bool, **heartbeat_extra) -> None:
+    """Validate the CLEAN remux in ``temp_out`` and swap it in for ``path`` (keeping owner/mode
+    and the configured backup). ``temp_out`` is deleted if anything fails."""
+    update_heartbeat("validating", str(path), progress=0, **heartbeat_extra)
+    try:
+        out_probe = ffprobe(temp_out)
+        if cfg.get("safety", {}).get("validate_output", True):
+            if expect_clean_audio:
+                validate_output(src_probe, out_probe, cfg)
+            else:
+                validate_output(src_probe, out_probe, cfg, expect_clean_audio=False)
+            if expect_clean_subtitle:
+                validate_clean_subtitle(src_probe, out_probe, cfg)
+        update_heartbeat("validating", str(path), progress=100, **heartbeat_extra)
+        preserve_metadata(src_stat, temp_out, cfg)
+        replace_with_output(path, temp_out, cfg)
+    except Exception:
+        try:
+            if temp_out.exists():
+                temp_out.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def report_json_from_txt(report: str | Path) -> Path:
@@ -1772,8 +2028,15 @@ def report_json_from_txt(report: str | Path) -> Path:
     return p.with_suffix(".json") if p.suffix.lower() == ".txt" else p
 
 
-def apply_report_to_file(path: Path, report: str | Path, cfg: dict, excluded_indices: list[int] | None = None) -> dict:
-    """Apply an already-analyzed report without retranscribing the movie."""
+def apply_report_to_file(path: Path, report: str | Path, cfg: dict, excluded_indices: list[int] | None = None,
+                         matcher: ProfanityMatcher | None = None) -> dict:
+    """Apply an already-analyzed report without retranscribing the movie.
+
+    Review exclusions apply to audio detections only. With CLEAN subtitles available
+    (and a ``matcher``), the subtitle is re-extracted and re-masked now and embedded in
+    the same remux as the CLEAN audio, or alone (``SUBTITLE_ONLY_STATUS``) when no audio
+    ranges were approved but the subtitle has matches, the same rules as normal processing.
+    """
     rp = report_json_from_txt(report)
     if not rp.exists():
         raise RuntimeError(f"Analysis JSON report not found: {rp}")
@@ -1800,33 +2063,223 @@ def apply_report_to_file(path: Path, report: str | Path, cfg: dict, excluded_ind
     ranges = merge_mute_ranges(
         dets, cfg, words=list(payload.get("transcript_words") or []), audio_path=precision_audio
     )
-    if not ranges:
-        return {"status": "no-detections", "report": str(Path(report)), "detections": 0}
-    src_stat = path.stat(); probe = ffprobe(path)
-    temp_out = path.with_name(path.name + ".censorarr.tmp" + path.suffix)
-    if temp_out.exists(): temp_out.unlink()
-    logging.info("REVIEW APPLY: building CLEAN track with %d approved mute ranges", len(ranges))
-    update_heartbeat("remuxing", str(path), progress=None, mute_ranges=len(ranges), review_apply=True)
-    remux_with_clean_track(path, temp_out, audio_rel, probe, ranges, cfg)
-    out_probe = ffprobe(temp_out)
-    if cfg.get("safety", {}).get("validate_output", True):
-        validate_output(probe, out_probe, cfg)
-    preserve_metadata(src_stat, temp_out, cfg)
-    if cfg.get("safety", {}).get("backup_original", False):
-        backup = path.with_name(path.name + ".preclean.bak")
-        if backup.exists(): raise RuntimeError(f"Backup already exists: {backup}")
-        os.replace(path, backup)
-        try: os.replace(temp_out, path)
-        except Exception:
-            os.replace(backup, path); raise
-    else:
-        os.replace(temp_out, path)
+    workdir = None
+    clean_sub = None
+    try:
+        if matcher is not None and clean_subtitle_unavailable_reason(cfg) is None:
+            workdir = _work_dir("censorarr-review-")
+            clean_sub = build_clean_subtitle(path, ffprobe(path), cfg, matcher, workdir)
+        kind = clean_remux_kind(ranges, clean_sub)
+        if kind is None:
+            return {"status": "no-detections", "report": str(Path(report)), "detections": 0}
+        src_stat = path.stat(); probe = ffprobe(path)
+        logging.info("REVIEW APPLY: building CLEAN %s with %d approved mute ranges",
+                     "track" if kind == REMUX_CLEAN_AUDIO else "subtitle", len(ranges))
+        update_heartbeat("remuxing", str(path), progress=None, mute_ranges=len(ranges), review_apply=True)
+        status = apply_clean_remux(
+            path, src_stat, probe, cfg, kind, audio_rel=audio_rel, ranges=ranges, clean_sub=clean_sub,
+            progress_callback=lambda pct: update_heartbeat("remuxing", str(path), progress=pct,
+                                                           mute_ranges=len(ranges), review_apply=True),
+        )
+    finally:
+        if workdir is not None:
+            shutil.rmtree(workdir, ignore_errors=True)
     payload["review"] = {"applied_at": time.time(), "excluded_indices": sorted(excluded),
                          "approved_detections": len(dets), "approved_mute_ranges": len(ranges)}
     payload["dry_run"] = False
+    if clean_sub is not None:
+        payload["clean_subtitle"] = clean_sub.report_section(subtitles_only=kind == REMUX_SUBTITLE_ONLY)
     rp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    logging.info("SUCCESS: review-approved CLEAN track applied: %s", path)
-    return {"status": "applied", "report": str(Path(report)), "detections": len(dets)}
+    logging.info("SUCCESS: review approval applied (%s): %s", status, path)
+    result = {"status": status, "report": str(Path(report)), "detections": len(dets)}
+    if clean_sub is not None:
+        result["clean_subtitle_masks"] = len(clean_sub.masks)
+        result["clean_subtitle_embedded"] = clean_sub.srt_path is not None
+    return result
+
+
+def embedded_clean_subtitle_record(result: dict) -> dict | None:
+    """The per-file ``clean_subtitle`` record for a normal or review-apply result that
+    embedded a CLEAN subtitle (same shape as a subtitles-only job's), or None."""
+    if not result.get("clean_subtitle_embedded"):
+        return None
+    return {"status": CLEAN_SUBTITLES_APPLIED_STATUS, "time": time.time(), "report": result.get("report"),
+            "masks": int(result.get("clean_subtitle_masks") or 0)}
+
+
+def clean_subtitle_unavailable_reason(cfg: dict) -> str | None:
+    """Why CLEAN subtitles cannot run with this config, or None when they can."""
+    if not bool((cfg.get("clean_subtitle", {}) or {}).get("enabled", False)):
+        return "CLEAN subtitles are disabled (clean_subtitle.enabled is false)"
+    if not bool((cfg.get("subtitle_assist", {}) or {}).get("enabled", True)):
+        return "CLEAN subtitles need Subtitle Assist, which is disabled (subtitle_assist.enabled is false)"
+    return None
+
+
+@dataclass
+class CleanSubtitle:
+    """A masked copy of the subtitle Subtitle Assist picked, ready to embed."""
+    srt_path: Path | None
+    source: dict | None
+    masks: list[dict]
+    errors: list[dict]
+
+    def report_section(self, subtitles_only: bool) -> dict:
+        return {"enabled": True, "subtitles_only": subtitles_only, "source": self.source,
+                "mask_count": len(self.masks), "masks": self.masks, "errors": self.errors}
+
+
+def build_clean_subtitle(path: Path, probe: dict, cfg: dict, matcher: ProfanityMatcher, workdir: Path) -> CleanSubtitle:
+    """Pick the Subtitle Assist source (never an existing CLEAN subtitle), mask it and write
+    ``workdir/clean-subtitle.srt``. ``srt_path`` is None when no usable text subtitle exists."""
+    srt, chosen, errors = subassist.materialize_best(path, probe, cfg, workdir)
+    if srt is None:
+        return CleanSubtitle(None, None, [], errors)
+    raw = srt.read_text(encoding="utf-8-sig", errors="replace")
+    masked, masks = subassist.mask_srt(raw, matcher, cfg.get("clean_subtitle", {}) or {})
+    out = workdir / "clean-subtitle.srt"
+    out.write_text(masked, encoding="utf-8")
+    return CleanSubtitle(out, chosen, masks, errors)
+
+
+def _work_dir(prefix: str) -> Path:
+    workroot = Path("/work")
+    try:
+        workroot.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=str(workroot)))
+    except OSError:
+        return Path(tempfile.mkdtemp(prefix=prefix))
+
+
+def replace_with_output(path: Path, temp_out: Path, cfg: dict) -> None:
+    """Swap a validated temp output in for ``path``, keeping a backup when configured."""
+    if cfg.get("safety", {}).get("backup_original", False):
+        backup = path.with_name(path.name + ".preclean.bak")
+        if backup.exists():
+            raise RuntimeError(f"Backup already exists: {backup}")
+        os.replace(path, backup)
+        try:
+            os.replace(temp_out, path)
+        except Exception:
+            os.replace(backup, path)
+            raise
+        logging.info("Original retained as backup: %s", backup)
+    else:
+        os.replace(temp_out, path)
+
+
+CLEAN_SUBTITLES_MODE = "clean-subtitles"
+CLEAN_SUBTITLES_APPLIED_STATUS = "clean-subtitles-applied"
+NO_SUBTITLE_SOURCE_STATUS = "no-subtitle-source"
+CLEAN_SUBTITLES_REPORT_SUFFIX = "-clean-subtitles"
+
+
+def clean_subtitles_file(path: Path, cfg: dict, matcher: ProfanityMatcher) -> dict:
+    """Subtitles-only job: add/replace the CLEAN subtitle without transcription.
+
+    Every other stream, including an existing CLEAN audio, is stream-copied. Statuses:
+    ``clean-subtitles-applied``, ``dry-run``, ``no-subtitle-source`` and
+    ``clean-subtitles-disabled`` (with ``reason``). Never waits for or asks Bazarr,
+    never needs review approval. The result also carries ``report`` and ``masks``.
+    """
+    reason = clean_subtitle_unavailable_reason(cfg)
+    if reason:
+        logging.info("Clean subtitles skipped for %s: %s", path, reason)
+        return {"status": "clean-subtitles-disabled", "reason": reason, "masks": 0}
+    logging.info("Cleaning subtitles only: %s", path)
+    update_heartbeat("preparing", str(path), progress=0, clean_subtitles=True)
+    src_stat = path.stat()
+    src_probe = ffprobe(path)
+    workdir = _work_dir("censorarr-subs-")
+    temp_out = path.with_name(path.name + ".censorarr.tmp" + path.suffix)
+    try:
+        clean = build_clean_subtitle(path, src_probe, cfg, matcher, workdir)
+        dry_run = bool(cfg.get("dry_run", True))
+        payload = {
+            "version": VERSION, "file": str(path), "mode": CLEAN_SUBTITLES_MODE, "dry_run": dry_run,
+            "source_fingerprint": fingerprint(path), "detections": [], "mute_ranges": [],
+            "clean_subtitle": clean.report_section(subtitles_only=True),
+        }
+        report = write_report(path, cfg, payload, name_suffix=CLEAN_SUBTITLES_REPORT_SUFFIX)
+        n = len(clean.masks)
+        if clean.srt_path is None:
+            logging.info("No usable text subtitle for a CLEAN subtitle: %s", path)
+            update_heartbeat("completed", str(path), progress=100, clean_subtitles=True)
+            return {"status": NO_SUBTITLE_SOURCE_STATUS, "report": str(report), "masks": 0}
+        if dry_run:
+            logging.info("DRY RUN: %d subtitle masks planned; media file was not modified", n)
+            update_heartbeat("completed", str(path), progress=100, clean_subtitles=True, dry_run=True)
+            return {"status": "dry-run", "report": str(report), "masks": n}
+
+        if temp_out.exists():
+            temp_out.unlink()
+        update_heartbeat("remuxing", str(path), progress=0, clean_subtitles=True, masks=n)
+        remux_clean_tracks(
+            path, temp_out, src_probe, cfg, clean_audio=None,
+            clean_subtitle=CleanSubtitleRequest(clean.srt_path),
+            progress_callback=lambda pct: update_heartbeat("remuxing", str(path), progress=pct, clean_subtitles=True, masks=n),
+        )
+        validate_and_replace(path, temp_out, src_stat, src_probe, cfg, expect_clean_audio=False,
+                             expect_clean_subtitle=True, clean_subtitles=True)
+        logging.info("SUCCESS: added/replaced CLEAN subtitle (%d masks): %s", n, path)
+        update_heartbeat("completed", str(path), progress=100, clean_subtitles=True, masks=n)
+        return {"status": CLEAN_SUBTITLES_APPLIED_STATUS, "report": str(report), "masks": n}
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+        try:
+            if temp_out.exists():
+                temp_out.unlink()
+        except OSError:
+            pass
+
+
+CLEAN_SUBTITLES_DECLINED_STATUS = "clean-subtitles-declined"
+
+
+def clean_subtitles_decline_reason(entry: dict | None) -> str | None:
+    """Why a subtitles-only job must leave this title alone, or None.
+
+    A title awaiting review is declined: the remux would change its fingerprint and the
+    pending review would refuse to apply. Approving the review adds the CLEAN subtitle.
+    """
+    if (entry or {}).get("status") == "awaiting-review":
+        return "Title is awaiting review; approving the review adds the CLEAN subtitle"
+    return None
+
+
+def record_clean_subtitles_state(entry: dict | None, record: dict, *, old_fp: str, new_fp: str, media_type: str) -> dict:
+    """Per-file state entry after a subtitles-only job.
+
+    An existing entry keeps its status (e.g. the CLEAN audio ``applied`` record) and
+    gets the result under ``clean_subtitle``; its fingerprint follows the remuxed file
+    only if it described the file right before the job. A file with no entry gets one with
+    no top-level status (it still reads as unprocessed) and no config signature, so
+    automatic scanning still processes it normally.
+    """
+    if entry:
+        out = {**entry, "clean_subtitle": record}
+        if entry.get("fingerprint") == old_fp:
+            out["fingerprint"] = new_fp
+        return out
+    return {"fingerprint": new_fp, "media_type": media_type, "clean_subtitle": record}
+
+
+def marker_refresh_after_clean_subtitles(media: Path, cfg: dict, old_fp: str, record: dict) -> None:
+    """Keep a completion marker valid across a subtitles-only remux.
+
+    The remux changes the file's fingerprint; a marker entry that matched the file
+    before the job is moved to the new fingerprint (status and per-feature records
+    untouched) so the scanner does not re-transcribe the title. No marker is created.
+    """
+    if not cfg.get("marker", {}).get("enabled", True) or cfg.get("dry_run", True):
+        return
+    data = marker_load(media, cfg)
+    entry = (data.get("files", {}) or {}).get(media.name)
+    if not entry or entry.get("fingerprint") != old_fp:
+        return
+    entry["fingerprint"] = fingerprint(media)
+    entry["clean_subtitle"] = record
+    marker_save(marker_path(media, cfg), data)
 
 
 _OVERALL_STAGE_SPANS: dict[str, tuple[float, float]] = {
@@ -1973,9 +2426,18 @@ def clear_cancelled(path: Path) -> None:
     if str(path) in data:
         data.pop(str(path), None); _write_json(CANCELLED_FILE, data)
 
-def pop_manual_job() -> dict | None:
+def pop_manual_job(skip_modes: Iterable[str] = ()) -> dict | None:
+    """Return the first queued manual job whose mode is not in ``skip_modes`` (it stays queued)."""
     q = _read_json(MANUAL_QUEUE, [])
-    return q[0] if isinstance(q, list) and q else None
+    if not isinstance(q, list):
+        return None
+    skip = set(skip_modes)
+    return next((job for job in q if str(job.get("mode", "process")) not in skip), None)
+
+def clean_subtitles_start_gate(cfg: dict) -> tuple[bool, str, dict]:
+    """Start rule for subtitles-only jobs: only the Plex playback rule, not the processing schedule."""
+    return integ.plex_playback_gate(cfg)
+
 
 def remove_manual_job(job_id: str) -> None:
     q = _read_json(MANUAL_QUEUE, [])
@@ -2057,10 +2519,14 @@ def subtitle_gate(path: Path, probe: dict, cfg: dict, fp: str) -> tuple[str, dic
     return "defer", {"reason": "waiting-for-bazarr", **rec}
 
 
+# Completion statuses where the media file itself changed and Plex should refresh it.
+PLEX_REFRESH_STATUSES = {"applied", CLEAN_SUBTITLES_APPLIED_STATUS, SUBTITLE_ONLY_STATUS}
+
+
 def after_success(path: Path, cfg: dict, status: str, rating: str | None, report: str | None) -> None:
     # Plex only needs a media refresh when the file itself changed. A no-detections completion writes
     # state/marker only and should not cause an unnecessary library refresh.
-    if status == "applied" and cfg.get("plex_activity", {}).get("refresh_after_processing", True):
+    if status in PLEX_REFRESH_STATUSES and cfg.get("plex_activity", {}).get("refresh_after_processing", True):
         try:
             item, _why = plex_item_for(path, cfg)
             key = item.get("ratingKey") if item else None
@@ -2221,8 +2687,11 @@ def daemon(cfg: dict, args: argparse.Namespace) -> None:
                 "media_type": media_type_for(p,cfg), "time": time.time(), "report": result.get("report"), "rating": rating,
                 "processing_seconds": elapsed, "detections": result.get("detections"),
             }
+            clean_sub_record = embedded_clean_subtitle_record(result)
+            if clean_sub_record:
+                state["files"][key]["clean_subtitle"] = clean_sub_record
             state_save(state_path, state)
-            if result.get("status") in {"applied", "no-detections", "skipped-clean-exists"}:
+            if result.get("status") in {"applied", "no-detections", "skipped-clean-exists", SUBTITLE_ONLY_STATUS}:
                 marker_write(p, cfg, str(result.get("status")), rating=rating, report=result.get("report"))
                 after_success(p, cfg, str(result.get("status")), rating, result.get("report"))
         except Exception as exc:
@@ -2247,12 +2716,15 @@ def daemon(cfg: dict, args: argparse.Namespace) -> None:
         rating = old.get("rating")
         started = time.time()
         try:
-            result = apply_report_to_file(p, report, cfg, list(job.get("excluded_indices") or []))
+            result = apply_report_to_file(p, report, cfg, list(job.get("excluded_indices") or []), matcher=matcher)
             state["files"][key] = {**old, "fingerprint": fingerprint(p), "config_signature": sig,
                                    "status": result.get("status"), "time": time.time(), "report": result.get("report"),
                                    "processing_seconds": max(0.0, time.time()-started), "review_applied": True}
+            clean_sub_record = embedded_clean_subtitle_record(result)
+            if clean_sub_record:
+                state["files"][key]["clean_subtitle"] = clean_sub_record
             state_save(state_path, state)
-            if result.get("status") in {"applied", "no-detections"}:
+            if result.get("status") in {"applied", "no-detections", SUBTITLE_ONLY_STATUS}:
                 marker_write(p, cfg, str(result.get("status")), rating=rating, report=result.get("report"))
                 after_success(p, cfg, str(result.get("status")), rating, result.get("report"))
         except Exception as exc:
@@ -2260,6 +2732,48 @@ def daemon(cfg: dict, args: argparse.Namespace) -> None:
             state["files"][key] = {**old, "status": "error", "error": str(exc), "time": time.time(), "version": VERSION}
             state_save(state_path, state)
             integ.notify("failed", f"Censorarr review apply failed: {p.name}: {exc}", cfg)
+        finally:
+            update_heartbeat("idle")
+
+    def handle_clean_subtitles(job: dict) -> None:
+        p = Path(str(job.get("path", "")))
+        key = str(p)
+        try:
+            old_fp = fingerprint(p)
+        except OSError:
+            return
+        clear_cancelled(p)
+        QUEUE_ACTIVITY_FILE.touch()
+        update_heartbeat("processing", key, clean_subtitles=True)
+        old = state["files"].get(key)
+        started = time.time()
+        try:
+            declined = clean_subtitles_decline_reason(old)
+            if declined:
+                logging.info("Clean subtitles declined for %s: %s", p, declined)
+                result = {"status": CLEAN_SUBTITLES_DECLINED_STATUS, "reason": declined, "masks": 0}
+            else:
+                result = clean_subtitles_file(p, cfg, matcher)
+            status = str(result.get("status"))
+            record = {"status": status, "time": time.time(), "report": result.get("report"),
+                      "masks": result.get("masks"), "processing_seconds": max(0.0, time.time() - started)}
+            if result.get("reason"):
+                record["reason"] = result["reason"]
+            new_fp = fingerprint(p) if p.exists() else old_fp
+            state["files"][key] = record_clean_subtitles_state(old, record, old_fp=old_fp, new_fp=new_fp,
+                                                               media_type=media_type_for(p, cfg))
+            state_save(state_path, state)
+            if status == CLEAN_SUBTITLES_APPLIED_STATUS:
+                marker_refresh_after_clean_subtitles(p, cfg, old_fp, record)
+                after_success(p, cfg, status, (old or {}).get("rating"), result.get("report"))
+        except Exception as exc:
+            logging.exception("FAILED cleaning subtitles %s: %s", p, exc)
+            record = {"status": "error", "error": str(exc), "time": time.time(), "version": VERSION,
+                      "processing_seconds": max(0.0, time.time() - started)}
+            state["files"][key] = record_clean_subtitles_state(old, record, old_fp=old_fp, new_fp=old_fp,
+                                                               media_type=media_type_for(p, cfg))
+            state_save(state_path, state)
+            integ.notify("failed", f"Censorarr clean subtitles failed: {p.name}: {exc}", cfg, {"path": str(p), "error": str(exc)})
         finally:
             update_heartbeat("idle")
 
@@ -2273,12 +2787,23 @@ def daemon(cfg: dict, args: argparse.Namespace) -> None:
     while not STOP:
         # Manual jobs have priority and can run even while automatic processing is paused.
         job = pop_manual_job()
+        if job and str(job.get("mode", "")) == CLEAN_SUBTITLES_MODE:
+            # Subtitles-only jobs wait while Plex is playing, like other jobs. While they wait,
+            # other manual jobs queued behind them still run; the waiting jobs stay queued.
+            allowed, gate_reason, gate_extra = clean_subtitles_start_gate(cfg)
+            if not allowed:
+                job = pop_manual_job(skip_modes={CLEAN_SUBTITLES_MODE})
+                if job is None:
+                    update_heartbeat("blocked", None, gate=gate_reason, **gate_extra)
+                    time.sleep(5)
+                    continue
         if job:
             jp = Path(str(job.get("path", "")))
             if jp.exists():
                 mode = str(job.get("mode", "process"))
                 logging.info("Manual job requested (%s): %s", mode, jp)
                 if mode == "apply-report": handle_review_apply(job)
+                elif mode == CLEAN_SUBTITLES_MODE: handle_clean_subtitles(job)
                 else: handle_one(jp, force=True)
             else:
                 logging.warning("Manual job file no longer exists: %s", jp)
