@@ -12,6 +12,7 @@
 - MP4/M4V files get the CLEAN subtitle as `mov_text` with a matching handler name; MKV files get SRT. Original subtitle flags are never changed: when no original MP4 subtitle is the default, the MP4 format's mandatory enabled subtitle is the CLEAN one.
 - Output validation checks for exactly one CLEAN subtitle and that every original subtitle track is kept with its default/forced flags.
 - Fixed Subtitle Assist and CLEAN subtitle jobs appearing stuck on ASS/SSA subtitles that contain vector drawings. Drawing coordinates are no longer checked against the dictionary; words in the same cue still are.
+- Fixed subtitles-only job progress: both bars now move while the embedded subtitle is extracted, and the overall bar no longer sits at 0% and then jumps to 85%.
 - New wiki page: CLEAN Subtitles.
 
 ## Unreleased — native Windows and shared worker fixes

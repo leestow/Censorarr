@@ -6,7 +6,7 @@ import re
 import subprocess
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 TEXT_CODECS = {
     "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text", "microdvd", "subviewer", "subviewer1",
@@ -158,7 +158,13 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess:
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
-def materialize_best(media: Path, probe: dict, cfg: dict, workdir: Path) -> tuple[Path | None, dict | None, list[dict]]:
+def materialize_best(media: Path, probe: dict, cfg: dict, workdir: Path,
+                     run_embedded: Callable[[list[str]], Any] | None = None) -> tuple[Path | None, dict | None, list[dict]]:
+    """Convert the best usable subtitle source to SRT in ``workdir``.
+
+    ``run_embedded`` runs the FFmpeg command that extracts an embedded subtitle. That reads
+    the whole media file, so callers can pass a runner that reports progress.
+    """
     sources = list_sources(media, probe, cfg)
     errors: list[dict] = []
     for i, src in enumerate(sources):
@@ -171,7 +177,7 @@ def materialize_best(media: Path, probe: dict, cfg: dict, workdir: Path) -> tupl
                 _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src["path"]),
                       "-c:s", "srt", str(out)])
             else:
-                _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(media),
+                (run_embedded or _run)(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(media),
                       "-map", f"0:s:{int(src['relative_index'])}", "-c:s", "srt", str(out)])
             if out.exists() and out.stat().st_size:
                 cues = parse_srt(out)

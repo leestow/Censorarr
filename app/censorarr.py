@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import wave
 from array import array
@@ -563,6 +564,11 @@ def run_ffmpeg_progress(cmd: list[str], duration_seconds: float | None, progress
         bufsize=1,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+    # Drain stderr while reading stdout: a file with many decode errors would otherwise
+    # fill the stderr pipe and block FFmpeg forever.
+    stderr_parts: list[str] = []
+    stderr_reader = threading.Thread(target=lambda: stderr_parts.append(proc.stderr.read()), daemon=True)
+    stderr_reader.start()
     last_pct = -1.0
     try:
         assert proc.stdout is not None
@@ -588,8 +594,9 @@ def run_ffmpeg_progress(cmd: list[str], duration_seconds: float | None, progress
                     last_pct = pct
                     try: progress_callback(pct)
                     except Exception: logging.debug("FFmpeg progress callback failed", exc_info=True)
-        stderr = proc.stderr.read() if proc.stderr is not None else ""
         rc = proc.wait()
+        stderr_reader.join()
+        stderr = "".join(stderr_parts)
         cp = subprocess.CompletedProcess(progress_cmd, rc, "", stderr)
         if rc != 0:
             if stderr:
@@ -2129,10 +2136,16 @@ class CleanSubtitle:
                 "mask_count": len(self.masks), "masks": self.masks, "errors": self.errors}
 
 
-def build_clean_subtitle(path: Path, probe: dict, cfg: dict, matcher: ProfanityMatcher, workdir: Path) -> CleanSubtitle:
+def build_clean_subtitle(path: Path, probe: dict, cfg: dict, matcher: ProfanityMatcher, workdir: Path,
+                         progress_callback=None) -> CleanSubtitle:
     """Pick the Subtitle Assist source (never an existing CLEAN subtitle), mask it and write
-    ``workdir/clean-subtitle.srt``. ``srt_path`` is None when no usable text subtitle exists."""
-    srt, chosen, errors = subassist.materialize_best(path, probe, cfg, workdir)
+    ``workdir/clean-subtitle.srt``. ``srt_path`` is None when no usable text subtitle exists.
+    ``progress_callback`` gets 0..100 while an embedded subtitle is extracted; it is never
+    called for an external subtitle file."""
+    run_embedded = None
+    if progress_callback is not None:
+        run_embedded = lambda cmd: run_ffmpeg_progress(cmd, duration_of(probe), progress_callback)
+    srt, chosen, errors = subassist.materialize_best(path, probe, cfg, workdir, run_embedded=run_embedded)
     if srt is None:
         return CleanSubtitle(None, None, [], errors)
     raw = srt.read_text(encoding="utf-8-sig", errors="replace")
@@ -2172,6 +2185,10 @@ CLEAN_SUBTITLES_MODE = "clean-subtitles"
 CLEAN_SUBTITLES_APPLIED_STATUS = "clean-subtitles-applied"
 NO_SUBTITLE_SOURCE_STATUS = "no-subtitle-source"
 CLEAN_SUBTITLES_REPORT_SUFFIX = "-clean-subtitles"
+# Overall progress of a subtitles-only job. Extracting an embedded subtitle and remuxing each
+# read the whole file, so they share the bar; the shared stage spans would jump to 85%.
+CLEAN_SUBTITLES_EXTRACT_END = 40.0
+CLEAN_SUBTITLES_REMUX_END = 98.0
 
 
 def clean_subtitles_file(path: Path, cfg: dict, matcher: ProfanityMatcher) -> dict:
@@ -2192,8 +2209,21 @@ def clean_subtitles_file(path: Path, cfg: dict, matcher: ProfanityMatcher) -> di
     src_probe = ffprobe(path)
     workdir = _work_dir("censorarr-subs-")
     temp_out = path.with_name(path.name + ".censorarr.tmp" + path.suffix)
+    remux_start = 0.0  # stays 0 for an external subtitle file: nothing to extract
+
+    def on_extract(pct: float) -> None:
+        nonlocal remux_start
+        remux_start = CLEAN_SUBTITLES_EXTRACT_END
+        update_heartbeat("preparing", str(path), progress=pct, clean_subtitles=True,
+                         preparation="extracting-subtitle",
+                         overall_progress=CLEAN_SUBTITLES_EXTRACT_END * pct / 100.0)
+
+    def on_remux(pct: float) -> None:
+        update_heartbeat("remuxing", str(path), progress=pct, clean_subtitles=True, masks=n,
+                         overall_progress=remux_start + (CLEAN_SUBTITLES_REMUX_END - remux_start) * pct / 100.0)
+
     try:
-        clean = build_clean_subtitle(path, src_probe, cfg, matcher, workdir)
+        clean = build_clean_subtitle(path, src_probe, cfg, matcher, workdir, progress_callback=on_extract)
         dry_run = bool(cfg.get("dry_run", True))
         payload = {
             "version": VERSION, "file": str(path), "mode": CLEAN_SUBTITLES_MODE, "dry_run": dry_run,
@@ -2213,11 +2243,11 @@ def clean_subtitles_file(path: Path, cfg: dict, matcher: ProfanityMatcher) -> di
 
         if temp_out.exists():
             temp_out.unlink()
-        update_heartbeat("remuxing", str(path), progress=0, clean_subtitles=True, masks=n)
+        on_remux(0.0)
         remux_clean_tracks(
             path, temp_out, src_probe, cfg, clean_audio=None,
             clean_subtitle=CleanSubtitleRequest(clean.srt_path),
-            progress_callback=lambda pct: update_heartbeat("remuxing", str(path), progress=pct, clean_subtitles=True, masks=n),
+            progress_callback=on_remux,
         )
         validate_and_replace(path, temp_out, src_stat, src_probe, cfg, expect_clean_audio=False,
                              expect_clean_subtitle=True, clean_subtitles=True)

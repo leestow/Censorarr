@@ -349,6 +349,47 @@ def clean_subtitles_job_tests(matcher):
     print('Subtitles-only CLEAN subtitle job end to end (MKV): PASS')
 
 
+def clean_subtitles_progress_tests(matcher):
+    """A subtitles-only job moves both bars through extraction and remux, without a jump to 85%."""
+    def run_job(movie, cfg):
+        with mock.patch.object(pc, 'update_heartbeat') as hb:
+            result = pc.clean_subtitles_file(movie, cfg, matcher)
+        assert result['status'] == 'clean-subtitles-applied', result
+        return [(c.args[0], c.kwargs.get('progress'), c.kwargs.get('overall_progress')) for c in hb.call_args_list]
+
+    with tempfile.TemporaryDirectory(prefix='censorarr-clean-subs-progress-') as td:
+        td = Path(td)
+        cfg = _clean_subtitle_cfg(td)
+        embedded = td / 'Embedded.mkv'
+        _make_media(embedded, srt_text=SRT_WITH_PROFANITY)
+        calls = run_job(embedded, cfg)
+        assert ('preparing', 100.0, 40.0) in calls, calls
+        remux = [c for c in calls if c[0] == 'remuxing']
+        assert remux[0] == ('remuxing', 0.0, 40.0) and remux[-1] == ('remuxing', 100.0, 98.0), calls
+        overall = [c[2] for c in calls if c[2] is not None]
+        assert overall == sorted(overall), calls
+
+        # An external SRT needs no extraction, so the remux owns the bar from the start.
+        external = td / 'External.mkv'
+        _make_media(external)
+        (td / 'External.en.srt').write_text(SRT_WITH_PROFANITY, encoding='utf-8')
+        remux = [c for c in run_job(external, cfg) if c[0] == 'remuxing']
+        assert remux[0] == ('remuxing', 0.0, 0.0) and remux[-1] == ('remuxing', 100.0, 98.0), remux
+    print('Subtitles-only job progress: PASS')
+
+
+def ffmpeg_progress_stderr_test():
+    """Heavy stderr output must not deadlock the progress reader."""
+    code = "import sys; sys.stderr.write('x' * 1000000); sys.stderr.flush(); print('progress=end')"
+    script = [sys.executable, '-c', code]
+    real_popen = subprocess.Popen
+    seen = []
+    with mock.patch.object(pc.subprocess, 'Popen', side_effect=lambda cmd, **kw: real_popen(script, **kw)):
+        cp = pc.run_ffmpeg_progress(['ffmpeg'], 10.0, seen.append)
+    assert len(cp.stderr) == 1000000 and seen[-1] == 100.0
+    print('FFmpeg progress with heavy stderr: PASS')
+
+
 def _set_sub_default(path, rel):
     """Re-mux in place so subtitle stream ``rel`` carries the default disposition."""
     tmp = path.with_name('default-' + path.name)
@@ -1147,6 +1188,8 @@ def main():
     clean_subtitle_mask_style_tests(matcher)
     clean_subtitle_config_tests()
     clean_subtitles_job_tests(matcher)
+    clean_subtitles_progress_tests(matcher)
+    ffmpeg_progress_stderr_test()
     clean_subtitle_placement_tests(matcher)
     clean_subtitles_mp4_job_tests(matcher)
     clean_subtitle_original_flags_validation_tests()
