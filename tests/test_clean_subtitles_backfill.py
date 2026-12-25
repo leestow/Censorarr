@@ -29,7 +29,7 @@ class BulkCleanSubtitlesTests(unittest.TestCase):
         queued, reset = [], []
         ns = extract("run_bulk_action", "queue_clean_subtitles", variables={
             "HTTPException": FakeHTTPException, "CONFIG": Path("config.yaml"), "pc": _pc(reason),
-            "state_row_for": lambda p: (rows or {}).get(str(p), {}),
+            "state_row_for": lambda p: {Path(k): v for k, v in (rows or {}).items()}.get(p, {}),
             "queue_process": lambda p, mode="process": queued.append((p, mode)) or {"path": str(p), "mode": mode},
             "reset_one": reset.append,
         })
@@ -55,7 +55,7 @@ class BulkCleanSubtitlesTests(unittest.TestCase):
         result = bulk("clean-subtitles", [Path("/media/A.mkv"), Path("/media/B.mkv")])
         self.assertEqual(queued, [(Path("/media/B.mkv"), "clean-subtitles")])
         self.assertEqual(result["count"], 1)
-        self.assertEqual([x["path"] for x in result["skipped"]], ["/media/A.mkv"])
+        self.assertEqual([x["path"] for x in result["skipped"]], [str(Path("/media/A.mkv"))])
         self.assertIn("review", result["skipped"][0]["reason"])
 
     def test_existing_actions_still_work(self):
@@ -110,7 +110,7 @@ class BackfillEndpointTests(unittest.TestCase):
             "HTTPException": FakeHTTPException, "CONFIG": Path("config.yaml"), "pc": _pc(reason),
             "queue_process": lambda p, mode="process": queued.append((p, mode)) or {"path": str(p), "mode": mode},
             "_clean_subtitle_backfill_history": lambda _cfg: dict(HISTORY if history is None else history),
-            "state_row_for": lambda p: (HISTORY if history is None else history).get(str(p), {}),
+            "state_row_for": lambda p: {Path(k): v for k, v in (HISTORY if history is None else history).items()}.get(p, {}),
         })
         return ns, queued
 
@@ -143,10 +143,10 @@ class BackfillEndpointTests(unittest.TestCase):
         result = ns["queue_clean_subtitle_backfill"](confirm=True)
         self.assertEqual(result["count"], 6)
         self.assertEqual({mode for _, mode in queued}, {"clean-subtitles"})
-        self.assertEqual(sorted(str(p) for p, _ in queued), sorted([
+        self.assertEqual(sorted(p for p, _ in queued), sorted(map(Path, [
             "/media/Applied.mkv", "/media/Cancelled.mkv", "/media/CleanExists.mkv",
             "/media/Dialogue.mkv", "/media/NoDetections.mkv", "/media/NoSource.mkv",
-        ]))
+        ])))
 
     def test_confirmed_backfill_refused_when_unavailable(self):
         ns, queued = self._ns(reason="CLEAN subtitles are disabled")

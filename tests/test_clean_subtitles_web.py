@@ -35,7 +35,7 @@ class QueueMediaJobTests(unittest.TestCase):
             "pc": SimpleNamespace(**PC_CONSTANTS, load_config=lambda _p: {}, clean_subtitle_unavailable_reason=lambda _cfg: reason,
                                   clean_subtitles_decline_reason=lambda e: "Title is awaiting review"
                                   if (e or {}).get("status") == "awaiting-review" else None),
-            "state_row_for": lambda p: (rows or {}).get(str(p), {}),
+            "state_row_for": lambda p: {Path(k): v for k, v in (rows or {}).items()}.get(p, {}),
             "queue_process": lambda p, mode="process": queued.append((p, mode)) or {"path": str(p), "mode": mode},
         })
         return ns["queue_media_job"], queued
