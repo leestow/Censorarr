@@ -819,7 +819,8 @@ class ProfanityMatcher:
         return out[:5]
 
 
-def select_audio_stream(probe: dict, configured: Any = "auto") -> tuple[dict, int]:
+def select_audio_stream(probe: dict, configured: Any = "auto", clean_title: str = "English - CLEAN") -> tuple[dict, int]:
+    """Prefer program audio over commentary in automatic mode. Explicit indices win."""
     audio = [s for s in probe.get("streams", []) if s.get("codec_type") == "audio"]
     if not audio:
         raise RuntimeError("No audio streams found")
@@ -827,11 +828,26 @@ def select_audio_stream(probe: dict, configured: Any = "auto") -> tuple[dict, in
         if configured < 0 or configured >= len(audio):
             raise RuntimeError(f"audio_track index {configured} is out of range")
         return audio[configured], configured
-    for rel, s in enumerate(audio):
-        lang = str(s.get("tags", {}).get("language", "")).lower()
-        if lang in {"eng", "en", "english"}:
-            return s, rel
-    return audio[0], 0
+
+    def commentary(stream: dict) -> bool:
+        tags = stream.get("tags") or {}
+        disposition = stream.get("disposition") or {}
+        name = " ".join(str(tags.get(k, "")) for k in ("title", "handler_name")).lower()
+        return bool(disposition.get("comment") or "commentary" in name or "comment track" in name)
+
+    def clean(stream: dict) -> bool:
+        tags = stream.get("tags") or {}
+        return any(str(tags.get(k, "")).strip().lower() == clean_title.strip().lower()
+                   for k in ("title", "handler_name"))
+
+    candidates = [(s, i) for i, s in enumerate(audio) if not commentary(s) and not clean(s)]
+    if not candidates:
+        raise RuntimeError("No non-commentary original audio track found; select audio_track explicitly")
+    def rank(item):
+        stream, index = item
+        lang = str((stream.get("tags") or {}).get("language", "")).lower()
+        return (lang in {"eng", "en", "english"}, bool((stream.get("disposition") or {}).get("default")), -index)
+    return max(candidates, key=rank)
 
 
 def find_clean_audio_streams(probe: dict, title: str) -> list[tuple[dict, int]]:
@@ -1598,7 +1614,7 @@ def process_file(path: Path, cfg: dict, model: WhisperModel, matcher: ProfanityM
         logging.info("Skipping; clean track already exists: %s", path)
         return {"status": "skipped-clean-exists"}
 
-    audio_stream, audio_rel = select_audio_stream(src_probe, cfg.get("audio_track", "auto"))
+    audio_stream, audio_rel = select_audio_stream(src_probe, cfg.get("audio_track", "auto"), clean_title)
     workroot = Path("/work")
     workroot.mkdir(parents=True, exist_ok=True)
     workdir = Path(tempfile.mkdtemp(prefix="censorarr-", dir=str(workroot)))
