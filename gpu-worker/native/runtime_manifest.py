@@ -101,6 +101,14 @@ def resolve(platform: str) -> dict:
                 continue
             if req.marker and not req.marker.evaluate():
                 continue
+            # A dependency with no version constraint may accept an already pinned root.
+            # Resolving it to the latest release first would falsely conflict with that pin.
+            if dep_name in chosen:
+                if req.specifier and Version(chosen[dep_name]) not in req.specifier:
+                    raise RuntimeError(
+                        f"{name} requires {dep_name}{req.specifier}, but {chosen[dep_name]} was selected"
+                    )
+                continue
             dep_version = latest_satisfying(dep_name, req.specifier)
             queue.append((dep_name, dep_version))
 
