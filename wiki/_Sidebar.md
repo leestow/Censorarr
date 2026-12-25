@@ -14,6 +14,7 @@
 - [Bazarr & Subtitles](https://github.com/leestow/Censorarr/wiki/Bazarr-and-Subtitles)
 - [Profanity & Detection](https://github.com/leestow/Censorarr/wiki/Profanity-and-Detection)
 - [CLEAN Audio & Safety](https://github.com/leestow/Censorarr/wiki/Clean-Audio-Review-and-Safety)
+- [CLEAN Subtitles](https://github.com/leestow/Censorarr/wiki/Clean-Subtitles)
 - [Scheduling & Notifications](https://github.com/leestow/Censorarr/wiki/Scheduling-and-Notifications)
 - [Updating](https://github.com/leestow/Censorarr/wiki/Updating)
 - [Troubleshooting](https://github.com/leestow/Censorarr/wiki/Troubleshooting)

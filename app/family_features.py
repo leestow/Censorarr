@@ -12,15 +12,14 @@ import os
 import time
 from pathlib import Path
 
+from censorarr import NO_PROFANITY_STATUSES
+
 
 FEATURE_PROFANITY = "profanity_censoring"
 FEATURE_DIALOGUE = "dialogue_enhancement"
-LEGACY_PROFANITY_STATUSES = {
-    "applied",
-    "no-detections",
-    "clean-exists",
-    "skipped-clean-exists",
-}
+# A subtitle-only clean (no audio detections, CLEAN subtitle added) completes profanity
+# analysis just like "no-detections" (both in NO_PROFANITY_STATUSES).
+LEGACY_PROFANITY_STATUSES = {"applied", "clean-exists", "skipped-clean-exists", *NO_PROFANITY_STATUSES}
 
 
 def install(pc, dialogue) -> None:
@@ -446,10 +445,10 @@ def install(pc, dialogue) -> None:
             result = original_process_file(path, run_cfg, model, matcher)
             status = str(result.get("status"))
 
-            # A no-detections profanity result still means profanity analysis completed.
+            # A no-detections (or subtitle-only clean) profanity result still means profanity analysis completed.
             # If Dialogue Enhancement is pending, add it without a second Whisper pass
             # and record BOTH feature completions in the same marker update.
-            if dialogue_enabled and dialogue_needed and status == "no-detections":
+            if dialogue_enabled and dialogue_needed and status in NO_PROFANITY_STATUSES:
                 return dialogue_only(
                     path,
                     cfg,

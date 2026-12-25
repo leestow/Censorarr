@@ -15,7 +15,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 
 _BAZARR_CACHE: dict[str, Any] = {"time": 0.0, "key": None, "items": []}
 _BAZARR_SERIES_CACHE: dict[str, Any] = {"time": 0.0, "key": None, "items": []}
@@ -506,6 +506,11 @@ def processing_gate(cfg: dict) -> tuple[bool, str, dict]:
     ok, why = schedule_allows_now(cfg)
     if not ok:
         return False, "schedule", {"reason": why}
+    return plex_playback_gate(cfg)
+
+
+def plex_playback_gate(cfg: dict) -> tuple[bool, str, dict]:
+    """Block while Plex is playing video, when ``plex_activity.pause_when_streaming`` is on."""
     pcfg = cfg.get("plex_activity", {})
     if pcfg.get("pause_when_streaming", False):
         try:

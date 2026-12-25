@@ -133,7 +133,7 @@
 (() => {
   const q=(s,r=document)=>r.querySelector(s),qa=(s,r=document)=>[...r.querySelectorAll(s)];
   const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  const good=s=>['applied','clean-exists','skipped-clean-exists','no-detections'].includes(String(s||''));
+  const good=s=>['applied','clean-exists','skipped-clean-exists','no-detections','subtitle-only-clean'].includes(String(s||''));
   const waiting=s=>['waiting-subtitle','waiting-rating'].includes(String(s||''));
   const review=s=>String(s||'')==='awaiting-review';
   let catalog={movies:[],series:[]},status={},loading=false;

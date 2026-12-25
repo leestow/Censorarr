@@ -10,6 +10,8 @@ Subtitle Assist is built into Censorarr. Bazarr is optional.
 
 Subtitle evidence augments Whisper. It does not replace Whisper and does not suppress profanity Whisper already detected.
 
+The subtitle Subtitle Assist picks can also be masked and embedded as a CLEAN subtitle track. See [CLEAN Subtitles](Clean-Subtitles.md).
+
 ## Default Subtitle Assist behavior
 
 The example configuration enables:

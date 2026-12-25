@@ -6,7 +6,7 @@ import re
 import subprocess
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 TEXT_CODECS = {
     "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text", "microdvd", "subviewer", "subviewer1",
@@ -53,6 +53,29 @@ def _external_language_kind(media: Path, p: Path) -> tuple[bool, bool, int]:
     return True, forced, 40
 
 
+def clean_subtitle_title(cfg: dict) -> str:
+    return str((cfg.get("clean_subtitle", {}) or {}).get("title") or "English - CLEAN")
+
+
+def is_clean_subtitle(stream: dict, cfg: dict) -> bool:
+    title = clean_subtitle_title(cfg).strip().lower()
+    tags = stream.get("tags", {}) or {}
+    return any(str(tags.get(k, "")).strip().lower() == title for k in ("title", "handler_name"))
+
+
+def find_clean_subtitle_streams(probe: dict, cfg: dict) -> list[tuple[dict, int]]:
+    """Existing CLEAN subtitle streams as ``(stream, subtitle-relative index)``, matched by title or MP4 handler name."""
+    out: list[tuple[dict, int]] = []
+    rel = 0
+    for s in probe.get("streams", []):
+        if s.get("codec_type") != "subtitle":
+            continue
+        if is_clean_subtitle(s, cfg):
+            out.append((s, rel))
+        rel += 1
+    return out
+
+
 def list_sources(media: Path, probe: dict, cfg: dict) -> list[dict]:
     scfg = subtitle_cfg(cfg)
     if not scfg.get("enabled", True):
@@ -88,6 +111,10 @@ def list_sources(media: Path, probe: dict, cfg: dict) -> list[dict]:
             tags = s.get("tags", {}) or {}
             lang = str(tags.get("language", "")).lower()
             title = str(tags.get("title", "")).lower()
+            if is_clean_subtitle(s, cfg):
+                # Never read an already-masked CLEAN subtitle back as a detection/cleaning source.
+                rel += 1
+                continue
             disp = s.get("disposition", {}) or {}
             forced = bool(disp.get("forced")) or "forced" in title
             usable = codec in TEXT_CODECS or (codec and codec not in IMAGE_CODECS)
@@ -131,7 +158,13 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess:
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
-def materialize_best(media: Path, probe: dict, cfg: dict, workdir: Path) -> tuple[Path | None, dict | None, list[dict]]:
+def materialize_best(media: Path, probe: dict, cfg: dict, workdir: Path,
+                     run_embedded: Callable[[list[str]], Any] | None = None) -> tuple[Path | None, dict | None, list[dict]]:
+    """Convert the best usable subtitle source to SRT in ``workdir``.
+
+    ``run_embedded`` runs the FFmpeg command that extracts an embedded subtitle. That reads
+    the whole media file, so callers can pass a runner that reports progress.
+    """
     sources = list_sources(media, probe, cfg)
     errors: list[dict] = []
     for i, src in enumerate(sources):
@@ -144,7 +177,7 @@ def materialize_best(media: Path, probe: dict, cfg: dict, workdir: Path) -> tupl
                 _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src["path"]),
                       "-c:s", "srt", str(out)])
             else:
-                _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(media),
+                (run_embedded or _run)(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(media),
                       "-map", f"0:s:{int(src['relative_index'])}", "-c:s", "srt", str(out)])
             if out.exists() and out.stat().st_size:
                 cues = parse_srt(out)
@@ -208,9 +241,20 @@ def parse_srt(path: Path) -> list[dict]:
     return cues
 
 
+# ASS vector drawings (\p1 events: "m 58 27 b 58 28 ...") reach SRT as thousands of coordinates, never speech.
+# Matching each one against the dictionary takes seconds per cue, so they are blanked before tokenizing.
+_NUM = r"-?\d+(?:\.\d+)?(?!\S)"
+_DRAWING_RE = re.compile(rf"(?<!\S)m\s+{_NUM}\s+{_NUM}\s+[blcmnps]\s+{_NUM}(?:\s+(?:{_NUM}|[blcmnps](?!\S)))*")
+
+
+def _blank_drawings(text: str) -> str:
+    """Replace drawing commands with spaces of equal length, keeping any words around them."""
+    return _DRAWING_RE.sub(lambda m: " " * len(m.group(0)), text)
+
+
 def cue_tokens(text: str) -> list[str]:
     # Keep apostrophes and contractions together. The profanity matcher performs its own normalization afterward.
-    return re.findall(r"[A-Za-z0-9]+(?:['’][A-Za-z0-9]+)?", clean_text(text))
+    return re.findall(r"[A-Za-z0-9]+(?:['’][A-Za-z0-9]+)?", _blank_drawings(clean_text(text)))
 
 
 def _alignment_maps(sub_tokens: list[str], transcript_words: list[dict]) -> tuple[dict[int, list[int]], float, list[str]]:
@@ -361,3 +405,206 @@ def build_candidates(cues: list[dict], transcript_words: list[dict], matcher: An
         if any(c["matched_id"]==x["matched_id"] and abs(c["start"]-x["start"])<.15 and abs(c["end"]-x["end"])<.3 for x in dedup): continue
         dedup.append(c)
     return dedup
+
+
+# ---------------------------------------------------------------------------
+# CLEAN subtitle masking
+# ---------------------------------------------------------------------------
+
+_SRT_TIME_RE = re.compile(r"(?P<a>\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(?P<b>\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})")
+# Markup that is not spoken text: HTML-like tags (<i>, <font ...>), ASS override blocks and ASS line breaks.
+_SRT_MARKUP_RE = re.compile(r"<[^>]*>|\{\\[^}]*\}|\\[Nn]")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:['’][A-Za-z0-9]+)?")
+
+
+def parse_srt_cues(raw: str) -> list[dict]:
+    """Parse SRT text keeping each cue's raw text (markup and line breaks intact).
+
+    Returns ``[{"timing", "start", "end", "text"}]`` where ``timing`` is the original
+    timing line and ``text`` the cue's raw lines joined with newlines. Blocks that
+    ``parse_srt`` would reject (no timing, empty text, non-positive duration) are skipped.
+    """
+    raw = raw.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    cues: list[dict] = []
+    for block in re.split(r"\n\s*\n", raw):
+        lines = [x.strip("\ufeff") for x in block.split("\n")]
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        ti = next((i for i, x in enumerate(lines) if "-->" in x), -1)
+        if ti < 0:
+            continue
+        m = _SRT_TIME_RE.search(lines[ti])
+        if not m:
+            continue
+        try:
+            start = _parse_ts(m.group("a")); end = _parse_ts(m.group("b"))
+        except Exception:
+            continue
+        text_lines = [x.rstrip() for x in lines[ti + 1:] if x.strip()]
+        text = "\n".join(text_lines)
+        if clean_text(text) and end > start:
+            cues.append({"timing": lines[ti].strip(), "start": start, "end": end, "text": text})
+    return cues
+
+
+def render_srt(cues: list[dict]) -> str:
+    """Write cues back out as SRT, numbered from 1."""
+    return "".join(f"{n}\n{c['timing']}\n{c['text']}\n\n" for n, c in enumerate(cues, start=1))
+
+
+def _visible_tokens(text: str) -> list[tuple[int, int, str]]:
+    """Spoken-word tokens of a raw cue as ``(start, end, token)`` character spans into ``text``.
+
+    Markup is blanked to spaces of equal length first, so spans index the raw text
+    directly and tags still separate words exactly as ``clean_text`` does.
+    """
+    visible = _blank_drawings(_SRT_MARKUP_RE.sub(lambda m: " " * len(m.group(0)), text))
+    return [(m.start(), m.end(), m.group(0)) for m in _TOKEN_RE.finditer(visible)]
+
+
+MASK_STYLES = ("asterisks", "first_letter", "remove")
+
+
+def _mask_word(word: str, style: str) -> str:
+    if style == "remove":
+        return ""
+    if style == "first_letter":
+        return word[:1] + "*" * (len(word) - 1)
+    return "*" * len(word)
+
+
+def mask_cue_text(text: str, matcher: Any, clean_cfg: dict) -> tuple[str, list[dict]]:
+    """Mask every dictionary match in one raw cue's text.
+
+    Uses the matcher exactly like Subtitle Assist candidate building (same dictionary,
+    severity threshold, overrides, custom words and user exceptions), then maps matched
+    token spans back onto the raw text so markup survives. Overlapping or adjacent
+    detections (multi-word phrases) are masked as one span. A token with an apostrophe
+    that does not match as a whole (``shit's``) is retried on the part before the
+    apostrophe so possessives and contractions do not leak.
+
+    Returns ``(masked_text, masks)`` with masks ``{original, masked, matched_id}`` in
+    text order.
+    """
+    style = str(clean_cfg.get("mask_style", "asterisks") or "asterisks")
+    tokens = _visible_tokens(text)
+    if not tokens:
+        return text, []
+    pseudo = [{"start": float(i), "end": float(i + 1), "word": t, "probability": 1.0} for i, (_a, _b, t) in enumerate(tokens)]
+    # (char start, char end, matched_id, token width)
+    spans: list[tuple[int, int, int, int, str]] = []
+    for d in matcher.match_words(pseudo, source="subtitle"):
+        i0 = max(0, int(d.start)); i1 = min(len(tokens), max(i0 + 1, int(round(d.end))))
+        spans.append((tokens[i0][0], tokens[i1 - 1][1], d.matched_id, i1 - i0))
+    covered = {i for i, (a, b, _t) in enumerate(tokens) if any(sa <= a and b <= sb for sa, sb, _m, _w in spans)}
+    for i, (a, _b, tok) in enumerate(tokens):
+        if i in covered:
+            continue
+        stem = re.split(r"['’]", tok, maxsplit=1)[0]
+        if stem == tok or not stem:
+            continue
+        hits = matcher.match_words([{"start": 0.0, "end": 1.0, "word": stem, "probability": 1.0}], source="subtitle")
+        if hits:
+            spans.append((a, a + len(stem), hits[0].matched_id, 1))
+
+    # Merge overlapping spans; the widest detection names the merged mask.
+    merged: list[list] = []
+    for a, b, mid, width in sorted(spans, key=lambda x: (x[0], -x[1])):
+        if merged and a < merged[-1][1]:
+            cur = merged[-1]
+            if width > cur[3]:
+                cur[2], cur[3] = mid, width
+            cur[1] = max(cur[1], b)
+        else:
+            merged.append([a, b, mid, width])
+
+    out: list[str] = []
+    masks: list[dict] = []
+    pos = 0
+    for a, b, mid, _w in merged:
+        segment = text[a:b]
+        # Mask the words inside the span; keep the spaces, punctuation and markup between them.
+        masked_segment = []
+        seg_pos = 0
+        for ta, tb, tok in _visible_tokens(segment):
+            masked_segment.append(segment[seg_pos:ta])
+            masked_segment.append(_mask_word(tok, style))
+            seg_pos = tb
+        masked_segment.append(segment[seg_pos:])
+        masked = "".join(masked_segment)
+        out.append(text[pos:a]); out.append(masked); pos = b
+        if style == "remove":
+            # Drop a dangling apostrophe suffix too (fuckin' / fucker's), not just the word.
+            tail = _APOSTROPHE_TAIL_RE.match(text, b)
+            if tail:
+                pos = tail.end()
+        masks.append({"original": clean_text(segment), "masked": clean_text(masked), "matched_id": mid})
+    out.append(text[pos:])
+    result = "".join(out)
+    if style == "remove" and masks:
+        result = _tidy_removed(text, result)
+    return result, masks
+
+
+_APOSTROPHE_TAIL_RE = re.compile(r"['’][A-Za-z0-9]*")
+_EMPTY_TAG_RE = re.compile(r"<(\w+)[^>]*>\s*</\1>")
+_LEADING_PUNCT_RE = re.compile(r"^(\s*(?:<[^>]+>|\{[^}]*\})*\s*(?:-\s*)?)[!?,.;:…]+\s*")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([,.!?;:…])")
+
+
+def _tidy_removed(original: str, text: str) -> str:
+    """Tidy a cue after words were removed: collapse spacing, drop empty tags, stray leading
+    punctuation, and lines left with no words. Lines the removal did not touch are kept as-is."""
+    orig_lines = original.split("\n")
+    new_lines = text.split("\n")
+    if len(orig_lines) != len(new_lines):  # removal never crosses lines; be safe anyway
+        orig_lines = [None] * len(new_lines)
+    kept: list[str] = []
+    for before, line in zip(orig_lines, new_lines):
+        if line == before:
+            kept.append(line)
+            continue
+        prev = None
+        while prev != line:
+            prev = line
+            line = _EMPTY_TAG_RE.sub("", line)
+        line = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", line)
+        line = _LEADING_PUNCT_RE.sub(r"\1", line)
+        line = re.sub(r"[ \t]{2,}", " ", line).strip()
+        if not re.search(r"[A-Za-z0-9]", clean_text(line)):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def mask_cues(cues: list[dict], matcher: Any, clean_cfg: dict) -> tuple[list[dict], list[dict]]:
+    """Mask parsed cues (``parse_srt_cues``). Returns ``(masked_cues, masks)``.
+
+    Each mask is ``{cue_index, cue_start, cue_end, original, masked, matched_id}``
+    (``cue_index`` refers to the input cues). Cues without matches are returned
+    unchanged; a cue the ``remove`` style empties is dropped.
+    """
+    out_cues: list[dict] = []
+    masks: list[dict] = []
+    cache: dict[str, tuple[str, list[dict]]] = {}  # ASS typesetting repeats identical cue text per frame
+    for ci, cue in enumerate(cues):
+        if cue["text"] not in cache:
+            cache[cue["text"]] = mask_cue_text(cue["text"], matcher, clean_cfg)
+        text, cue_masks = cache[cue["text"]]
+        if text.strip():  # the remove style can empty a cue entirely; drop it
+            out_cues.append({**cue, "text": text})
+        for m in cue_masks:
+            masks.append({"cue_index": ci, "cue_start": cue["start"], "cue_end": cue["end"], **m})
+    return out_cues, masks
+
+
+def mask_srt(raw: str, matcher: Any, clean_cfg: dict) -> tuple[str, list[dict]]:
+    """Mask an SRT document. Returns ``(masked_srt_text, masks)``; see ``mask_cues``.
+
+    When nothing is masked the input is returned unchanged.
+    """
+    cues = parse_srt_cues(raw)
+    masked_cues, masks = mask_cues(cues, matcher, clean_cfg)
+    if not masks:
+        return raw, []
+    return render_srt(masked_cues), masks

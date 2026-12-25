@@ -17,7 +17,7 @@ import automation_audio_sources
 import fast_metadata_cache
 from dialogue_enhancement import DEFAULTS
 
-DEV_VERSION = "1.7.1"
+DEV_VERSION = "1.7.2"
 WIKI_REPO = "leestow/Censorarr"
 WIKI_BRANCH = "family-safe-media"
 WIKI_TTL_SECONDS = 6 * 3600
@@ -336,6 +336,12 @@ def install(app, core) -> None:
         overview_controls = core.STATIC / "ui-overview-controls.js"
         if overview_controls.is_file():
             content += "\n\n/* Overview stop/pause controls */\n" + overview_controls.read_text(encoding="utf-8")
+        clean_subtitles = core.STATIC / "ui-clean-subtitles.js"
+        if clean_subtitles.is_file():
+            content += "\n\n/* Per-file Clean subtitles action */\n" + clean_subtitles.read_text(encoding="utf-8")
+        clean_subtitles_backfill = core.STATIC / "ui-clean-subtitles-backfill.js"
+        if clean_subtitles_backfill.is_file():
+            content += "\n\n/* Bulk Clean subtitles action and library backfill */\n" + clean_subtitles_backfill.read_text(encoding="utf-8")
         content += (
             "\n\n/* Isolated Setup Wizard loader. The wizard is a separate script request so a "
             "wizard parse/runtime error cannot prevent the main Censorarr UI bundle from loading. */\n"
