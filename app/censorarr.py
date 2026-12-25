@@ -2140,7 +2140,8 @@ def daemon(cfg: dict, args: argparse.Namespace) -> None:
             return
         if not force and marker_matches(p, cfg):
             return
-        if not force and old.get("fingerprint") == fp and old.get("config_signature") == sig and old.get("status") == "dry-run":
+        # Keep unchanged review reports stable until approval or explicit reprocessing.
+        if not force and old.get("fingerprint") == fp and old.get("config_signature") == sig and old.get("status") in {"dry-run", "awaiting-review"}:
             return
         # Do not burn hours retrying a deterministic failure every scan. A new
         # Censorarr version or a manual/GUI reprocess will try it again. Permission
