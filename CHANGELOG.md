@@ -2,6 +2,8 @@
 
 ## Unreleased — native Windows and shared worker fixes
 
+- Prevent automatic scans from repeatedly analyzing unchanged files awaiting review; keep the saved report until approval, a changed file/configuration, or manual reprocessing (issue #12).
+
 - Stop Current now removes the active manual queue entry before restarting the worker; stopped jobs should not immediately be picked up again (issue #9).
 - Worker cancellation now attempts to terminate its FFmpeg/FFprobe process tree, using Windows taskkill or a POSIX process group.
 - Clearing the live log uses a visibility marker instead of truncating an active worker log file; the UI, streaming endpoint and log download show messages after the latest clear.
