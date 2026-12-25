@@ -155,6 +155,20 @@ clean_track:
   codec: auto
 ```
 
+## CLEAN subtitle
+
+```yaml
+clean_subtitle:
+  enabled: false
+  title: English - CLEAN
+  language: eng
+  mask_style: asterisks   # asterisks, first_letter or remove
+  make_default: false
+  place_first: true
+```
+
+Requires Subtitle Assist. See [CLEAN Subtitles](Clean-Subtitles.md) for every setting and the library backfill.
+
 ## Schedule
 
 ```yaml

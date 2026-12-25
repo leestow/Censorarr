@@ -5,10 +5,10 @@
 #define MyAppVersion GetEnv("CENSORARR_APP_VERSION")
 #define MyFileVersion GetEnv("CENSORARR_FILE_VERSION")
 #if MyAppVersion == ""
-  #define MyAppVersion "1.7.1"
+  #define MyAppVersion "1.7.2"
 #endif
 #if MyFileVersion == ""
-  #define MyFileVersion "1.7.1.0"
+  #define MyFileVersion "1.7.2.0"
 #endif
 
 [Setup]

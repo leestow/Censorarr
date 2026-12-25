@@ -19,6 +19,8 @@ Censorarr preserves retained original media streams and creates a separate CLEAN
 
 Reprocessing replaces the existing CLEAN track rather than stacking additional CLEAN tracks.
 
+Censorarr can also add a masked **English - CLEAN** subtitle track next to the CLEAN audio. It is off by default; see [CLEAN Subtitles](Clean-Subtitles.md).
+
 ## Original audio
 
 Censorarr does not intentionally destroy the retained original audio track when adding the CLEAN version.
@@ -33,6 +35,8 @@ review_mode:
 When enabled, analysis stops at the review screen.
 
 Approving uses the existing analysis report, so the file does not need to be transcribed again.
+
+With CLEAN subtitles enabled, approving also adds the CLEAN subtitle. Review choices apply to audio detections only.
 
 ## Safe replacement
 

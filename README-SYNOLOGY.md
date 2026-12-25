@@ -1,4 +1,4 @@
-# Censorarr 1.7.1 — Synology Installation
+# Censorarr 1.7.2 — Synology Installation
 
 Censorarr can run standalone against mounted Movies and TV Shows folders. Plex, Radarr, Sonarr, Bazarr, and the remote GPU Worker are optional integrations.
 

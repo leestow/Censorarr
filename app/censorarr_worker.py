@@ -18,7 +18,7 @@ import manual_processing
 import plex_metadata_cache
 import worker_preflight_guard
 
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 pc.VERSION = VERSION
 pc.DEFAULT_CONFIG.setdefault("safety", {})["ensure_readable_output"] = True
 
@@ -115,7 +115,7 @@ def after_success_with_plex_analyze(
     _original_after_success(path, cfg, status, rating, report)
 
     plex_cfg = cfg.get("plex_activity", {}) or {}
-    if status not in {"applied", "dialogue-applied"} or not bool(plex_cfg.get("refresh_after_processing", True)):
+    if status not in (set(pc.PLEX_REFRESH_STATUSES) | {"dialogue-applied"}) or not bool(plex_cfg.get("refresh_after_processing", True)):
         return
 
     try:

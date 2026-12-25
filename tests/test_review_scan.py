@@ -80,7 +80,10 @@ class ReviewScanTests(unittest.TestCase):
             path.touch()
             self.state["files"][str(path)] = self.row.copy()
             self.ns.update({
-                "apply_report_to_file": lambda p, report, cfg, excluded:
+                "matcher": object(),
+                "SUBTITLE_ONLY_STATUS": "subtitle-only-clean",
+                "embedded_clean_subtitle_record": lambda result: None,
+                "apply_report_to_file": lambda p, report, cfg, excluded, **kwargs:
                     self.calls.append(("apply", report, excluded)) or
                     {"status": "applied", "report": report},
                 "marker_write": lambda *args, **kwargs: self.calls.append("marker"),

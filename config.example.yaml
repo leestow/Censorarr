@@ -175,6 +175,22 @@ clean_track:
   reprocess_existing_clean: false
   codec: auto
 
+# Optional CLEAN subtitle: a masked copy of the English text subtitle Subtitle Assist picks,
+# embedded as its own track. Requires subtitle_assist.enabled. Original subtitles are never changed
+# and an existing clean subtitle is always replaced.
+clean_subtitle:
+  enabled: false
+  # Track name; a subtitle with this title/handler name is treated as the clean subtitle
+  # (replaced on each run, never used as a source).
+  title: English - CLEAN
+  language: eng
+  # asterisks: "****"   first_letter: "f***"   remove: word dropped, spacing tidied
+  mask_style: asterisks
+  # true marks the clean subtitle default and clears default on every other subtitle track.
+  make_default: false
+  # true puts the clean subtitle before the original subtitle tracks; false appends it after them.
+  place_first: true
+
 # Automatic jobs only. Manual Process/Reprocess from the GUI can still run outside the schedule.
 processing_schedule:
   enabled: false
