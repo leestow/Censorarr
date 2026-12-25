@@ -30,7 +30,7 @@ import subtitle_assist as subassist
 import remote_asr
 import secrets_store as secret_store
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 STOP = False
 
 FAMILY_ALIASES: dict[str, list[str]] = {
