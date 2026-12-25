@@ -31,6 +31,24 @@
       .fs-sidebar-collapse{top:78px!important;right:8px!important;width:25px!important;height:25px!important;z-index:30!important;padding:0!important;font-size:11px!important}
       .app-shell.fs-collapsed .fs-sidebar-collapse{right:8px!important}
 
+      /* On phones the legacy .right rule stacks header controls vertically,
+         but the family dashboard fixes the appbar at 72px. Overflowing header
+         controls can cover the media toolbar (the appbar has a higher z-index).
+         Let the header grow in normal flow and give search its own row. */
+      @media(max-width:760px){
+        .appbar{position:relative!important;height:auto!important;min-height:72px;padding:10px 12px!important}
+        .appbar .right{flex-direction:row!important;flex-wrap:wrap!important;align-items:center!important;justify-content:flex-start!important;min-width:0;gap:8px!important}
+        .appbar .right #fsGlobalSearch{flex:1 0 100%;width:100%;min-width:0!important;max-width:none!important;min-height:44px;font-size:16px}
+        .appbar .right .fs-top-spacer{display:none}
+        .appbar .right .fs-topbtn{flex:0 1 auto;max-width:100%;min-height:44px;height:auto!important;white-space:normal}
+        /* All Media and Movies/TV have separate markup but the same requirement:
+           keep the editable field inside the viewport and on its own row. */
+        #mediaListView > .page-actions,#allMediaPane .fs-all-head{min-width:0;flex-wrap:wrap}
+        #mediaListView #mediaSearch,#allMediaPane #fsAllSearch{flex:1 0 100%;width:100%;min-width:0!important;max-width:100%;min-height:44px;font-size:16px}
+        #mediaListView > .page-actions > .spacer,#allMediaPane .fs-all-head > .spacer{display:none}
+        #mediaListView #mediaStatusFilter{min-width:0;max-width:100%}
+      }
+
       /* Current filename belongs on the operational page, not the compact worker card. */
       .fs-worker-current-job-row{display:none!important}
 
