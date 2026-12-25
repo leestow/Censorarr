@@ -26,7 +26,7 @@ import subtitle_assist as subassist
 import remote_asr
 import secrets_store as secret_store
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 CONFIG = Path(os.environ.get("CENSORARR_CONFIG", "/config/config.yaml"))
 LOG = Path("/config/censorarr.log")
 HEARTBEAT = Path("/config/heartbeat.json")

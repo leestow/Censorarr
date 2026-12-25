@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased — native Windows and shared worker fixes
+## 1.7.1
+
+- Fix mobile media search and header layout at phone widths (issues #17, PR #18).
 
 - Prevent automatic scans from repeatedly analyzing unchanged files awaiting review; keep the saved report until approval, a changed file/configuration, or manual reprocessing (issue #12).
 
